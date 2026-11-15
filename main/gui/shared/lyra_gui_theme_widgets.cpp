@@ -4,6 +4,9 @@
  */
 
 #include "../lyra_gui_internal.h"
+#if defined(LYRA_PLATFORM_DENVER)
+#include "lyra_denver_audio.h"
+#endif
 
 namespace lyra::gui::internal {
 
@@ -22,7 +25,9 @@ const char *theme_name(Theme theme)
 
 void apply_theme_palette()
 {
+#if !defined(LYRA_PLATFORM_DENVER)
     s_neon_hud = s_theme == Theme::NeonSky;
+#endif
     const size_t accent_index = static_cast<size_t>(s_accent_colour) < kAccentPaletteCount ?
                                 s_accent_colour : 0;
     const AccentPalette &accent = kAccentPalettes[accent_index];
@@ -322,10 +327,34 @@ void push_navigation_state()
 {
     const NavigationState state = capture_navigation_state();
     if (s_navigation_depth == kNavigationDepth) {
+#if defined(LYRA_PLATFORM_DENVER)
+        lv_free(s_navigation[0]);
+#endif
         std::move(s_navigation + 1, s_navigation + kNavigationDepth, s_navigation);
         --s_navigation_depth;
     }
+#if defined(LYRA_PLATFORM_DENVER)
+    // Allocate history from LVGL only as the user navigates. The decoder
+    // needs the contiguous stock heap even on a fresh launch.
+    auto *saved = static_cast<NavigationState *>(lv_malloc(sizeof(NavigationState)));
+    if (!saved) return;
+    std::memcpy(saved, &state, sizeof(state));
+    s_navigation[s_navigation_depth++] = saved;
+#else
     s_navigation[s_navigation_depth++] = state;
+#endif
+}
+
+NavigationState pop_navigation_state()
+{
+#if defined(LYRA_PLATFORM_DENVER)
+    auto *saved = s_navigation[--s_navigation_depth];
+    const NavigationState state = *saved;
+    lv_free(saved);
+    return state;
+#else
+    return s_navigation[--s_navigation_depth];
+#endif
 }
 
 void restore_navigation_state(const NavigationState &state)
@@ -355,6 +384,12 @@ void restore_navigation_state(const NavigationState &state, size_t list_page)
 void navigate_to(View target)
 {
     if (target == s_view) return;
+#if defined(LYRA_PLATFORM_DENVER)
+    if (!denver_view_available(target)) {
+        render(target);
+        return;
+    }
+#endif
     push_navigation_state();
     s_list_page = 0;
     render(target);
@@ -364,7 +399,7 @@ void navigate_back(View fallback)
 {
     if (s_view == View::PlaylistCreate) s_playlist_create_from_queue = false;
     if (s_navigation_depth) {
-        restore_navigation_state(s_navigation[--s_navigation_depth]);
+        restore_navigation_state(pop_navigation_state());
         return;
     }
     s_list_page = 0;
@@ -400,6 +435,9 @@ size_t search_page_size()
 lv_obj_t *make_box(lv_obj_t *parent, int x, int y, int width, int height,
                    lv_color_t color, int radius, bool show_border)
 {
+#if defined(LYRA_PLATFORM_DENVER)
+    lyra_denver_audio_poll_during_layout();
+#endif
     lv_obj_t *box = lv_obj_create(parent);
     lv_obj_set_pos(box, x, y);
     lv_obj_set_size(box, width, height);
@@ -438,6 +476,9 @@ lv_obj_t *make_box(lv_obj_t *parent, int x, int y, int width, int height,
 
 lv_obj_t *make_label(lv_obj_t *parent, const char *text, lv_color_t color)
 {
+#if defined(LYRA_PLATFORM_DENVER)
+    lyra_denver_audio_poll_during_layout();
+#endif
     if (s_neon_hud && lv_color_eq(color, kTextPrimary) &&
         lv_obj_check_type(parent, &lv_obj_class) && lv_obj_get_child_count(parent) == 0 &&
         (lv_color_eq(lv_obj_get_style_bg_color(parent, LV_PART_MAIN), kSurfaceRaised) ||
@@ -453,6 +494,7 @@ lv_obj_t *make_label(lv_obj_t *parent, const char *text, lv_color_t color)
     }
     if (is_zeno_theme()) color = zeno_label_color(parent, color);
     lv_obj_t *label = lv_label_create(parent);
+    if (!label) return nullptr;
     lv_label_set_text(label, text);
     if (is_zeno_theme()) {
         // The parent row controls this state only during a press. Removing
@@ -495,6 +537,9 @@ void make_marquee(lv_obj_t *label, int width)
 lv_obj_t *make_button(lv_obj_t *parent, int x, int y, int width, int height,
                       lv_color_t color, int radius, bool show_border)
 {
+#if defined(LYRA_PLATFORM_DENVER)
+    lyra_denver_audio_poll_during_layout();
+#endif
     lv_obj_t *button = lv_button_create(parent);
     lv_obj_set_pos(button, x, y);
     lv_obj_set_size(button, width, height);
@@ -550,7 +595,12 @@ void configure_cover_aware_scroll(lv_obj_t *body)
     lv_obj_add_flag(body, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_flag(body, LV_OBJ_FLAG_SCROLL_MOMENTUM);
     lv_obj_set_scroll_dir(body, LV_DIR_VER);
+#if defined(LYRA_PLATFORM_DENVER)
+    lv_obj_set_scrollbar_mode(body, LV_SCROLLBAR_MODE_AUTO);
+    lv_obj_clear_flag(body, LV_OBJ_FLAG_SCROLL_ELASTIC);
+#else
     lv_obj_set_scrollbar_mode(body, LV_SCROLLBAR_MODE_OFF);
+#endif
 }
 
 lv_obj_t *make_scroll_body(int top)
@@ -569,6 +619,11 @@ void style_root()
     s_player_progress_touch = nullptr;
     s_player_elapsed_label = nullptr;
     s_player_duration_label = nullptr;
+    s_player_title_label = nullptr;
+    s_player_artist_label = nullptr;
+    s_player_album_label = nullptr;
+    s_player_queue_position_label = nullptr;
+    s_player_favorite_heart_icon = nullptr;
     s_audio_eof_seen = false;
     s_player_progress_dragging = false;
     s_player_progress_drag_value = 0;
@@ -583,6 +638,7 @@ void style_root()
     lv_obj_set_style_border_width(s_screen, 0, 0);
     lv_obj_set_style_pad_all(s_screen, 0, 0);
     lv_obj_clear_flag(s_screen, LV_OBJ_FLAG_SCROLLABLE);
+#if !defined(LYRA_PLATFORM_DENVER)
     if (!is_zeno_theme()) make_zeno_background();
     // Release the inactive theme's PSRAM before loading the next background.
     if (is_cute_theme()) {
@@ -594,6 +650,7 @@ void style_root()
     }
     if (is_zeno_theme()) make_zeno_background();
     make_aura_background();
+#endif
 }
 
 void route_cb(lv_event_t *event)
@@ -633,7 +690,12 @@ View back_view(View view)
                    s_library_tab == LibraryTab::Years ? View::LibraryYears : View::Library;
         case View::FolderPlaylist:
         case View::FolderDetail: return View::Folders;
-        case View::FileViewer: return file_viewer_back_view();
+        case View::FileViewer:
+#if defined(LYRA_PLATFORM_DENVER)
+            return View::Apps;
+#else
+            return file_viewer_back_view();
+#endif
         case View::Calculator:
         case View::Calendar:
         case View::Stopwatch:
@@ -661,7 +723,12 @@ View back_view(View view)
         case View::SetupComplete: return View::Menu;
         case View::SortingOptions: return View::SortingSettings;
         case View::CrossfadeOptions:
+#if defined(LYRA_PLATFORM_DENVER)
+            return View::PlaybackSettings;
+        case View::SleepTimerOptions: return View::Player;
+#else
         case View::SleepTimerOptions: return View::PlaybackSettings;
+#endif
         case View::About: return View::Settings;
         case View::DebugMenu: return View::About;
         case View::Licenses: return View::Settings;

@@ -148,6 +148,19 @@ void format_track_number(uint32_t number, char *output, size_t capacity)
 void format_file_size(uint64_t bytes, char *output, size_t capacity)
 {
     if (!output || capacity == 0) return;
+#if defined(LYRA_PLATFORM_DENVER)
+    if (bytes < 1024u) {
+        format_u64(lyra::i18n::StringId::SizeBytes, bytes, output, capacity);
+    } else if (bytes < 1024u * 1024u) {
+        const uint32_t tenths = static_cast<uint32_t>((bytes * 10ull + 512ull) >> 10);
+        std::snprintf(output, capacity, "%u.%u KB",
+                      static_cast<unsigned>(tenths / 10u), static_cast<unsigned>(tenths % 10u));
+    } else {
+        const uint32_t hundredths = static_cast<uint32_t>((bytes * 100ull + 524288ull) >> 20);
+        std::snprintf(output, capacity, "%u.%02u MB",
+                      static_cast<unsigned>(hundredths / 100u), static_cast<unsigned>(hundredths % 100u));
+    }
+#else
     if (bytes < 1024u) {
         format_u64(lyra::i18n::StringId::SizeBytes, bytes, output, capacity);
     } else if (bytes < 1024u * 1024u) {
@@ -158,6 +171,7 @@ void format_file_size(uint64_t bytes, char *output, size_t capacity)
         format_float(lyra::i18n::StringId::SizeGigabytes,
                      bytes / (1024.0 * 1024.0 * 1024.0), output, capacity);
     }
+#endif
 }
 
 } // namespace lyra::gui::internal

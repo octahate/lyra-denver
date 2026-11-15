@@ -51,6 +51,7 @@ lyra::media::SortSection s_page_jump_sort_section = lyra::media::SortSection::So
 lv_obj_t *s_page_jump_value_label = nullptr;
 lv_obj_t *s_page_jump_go_button = nullptr;
 lv_obj_t *s_page_jump_go_label = nullptr;
+#if !defined(LYRA_PLATFORM_DENVER)
 lv_obj_t *s_sort_location_body = nullptr;
 lv_obj_t *s_sort_location_loading = nullptr;
 lv_timer_t *s_sort_location_timer = nullptr;
@@ -170,11 +171,12 @@ void format_location_duration(uint64_t milliseconds, char *output, size_t capaci
                       static_cast<unsigned long long>(remainder));
     }
 }
+#endif
 
 void return_to_page(size_t target_page)
 {
     if (s_navigation_depth) {
-        const NavigationState previous = s_navigation[--s_navigation_depth];
+        const NavigationState previous = pop_navigation_state();
         restore_navigation_state(previous, target_page);
     } else {
         s_list_page = target_page;
@@ -182,6 +184,7 @@ void return_to_page(size_t target_page)
     }
 }
 
+#if !defined(LYRA_PLATFORM_DENVER)
 void free_sort_location_request(SortLocationRequest *request)
 {
     if (!request) return;
@@ -452,6 +455,7 @@ void start_sort_location_timer()
     stop_sort_location_timer();
     s_sort_location_timer = lv_timer_create(sort_location_poll_cb, 100, nullptr);
 }
+#endif
 
 bool page_input_value(size_t *page)
 {
@@ -506,6 +510,7 @@ void page_jump_key_cb(lv_event_t *event)
     refresh_page_jump_input();
 }
 
+#if !defined(LYRA_PLATFORM_DENVER)
 void page_jump_tab_cb(lv_event_t *event)
 {
     s_page_jump_show_sort = reinterpret_cast<uintptr_t>(lv_event_get_user_data(event)) != 0;
@@ -523,6 +528,7 @@ void make_page_jump_tab(lv_obj_t *parent, int x, const char *label, bool selecte
     lv_obj_add_event_cb(button, page_jump_tab_cb, LV_EVENT_CLICKED,
                         reinterpret_cast<void *>(show_sort ? 1u : 0u));
 }
+#endif
 
 void render_page_entry()
 {
@@ -583,6 +589,7 @@ void render_page_entry()
     refresh_page_jump_input();
 }
 
+#if !defined(LYRA_PLATFORM_DENVER)
 void render_sort_locations()
 {
     const lyra::media::SortSetting setting =
@@ -630,6 +637,7 @@ void render_sort_locations()
         start_sort_location_timer();
     }
 }
+#endif
 
 } // namespace
 
@@ -642,22 +650,29 @@ void open_page_jump(size_t total, size_t page_size, size_t page_count)
     s_page_jump_return_view = s_view;
     s_page_jump_digits[0] = '\0';
     s_page_jump_show_sort = false;
+#if defined(LYRA_PLATFORM_DENVER)
+    s_page_jump_has_sort = false;
+#else
     s_page_jump_has_sort = page_jump_sort_section(s_view, &s_page_jump_sort_section);
+#endif
     push_navigation_state();
     render(View::PageJump);
 }
 
 void render_page_jump()
 {
+#if !defined(LYRA_PLATFORM_DENVER)
     stop_sort_location_timer();
     s_sort_location_body = nullptr;
     s_sort_location_loading = nullptr;
     s_sort_location_view_context = nullptr;
+#endif
     s_page_jump_value_label = nullptr;
     s_page_jump_go_button = nullptr;
     s_page_jump_go_label = nullptr;
     make_header(tr(lyra::i18n::StringId::PageJumpTitle), View::Menu, true,
                 nullptr, nav_back_cb);
+#if !defined(LYRA_PLATFORM_DENVER)
     if (s_page_jump_has_sort) {
         lv_obj_t *tabs = make_box(s_screen, 7, 72, 306, 38, kBackground);
         make_page_jump_tab(tabs, 0, tr(lyra::i18n::StringId::PageJumpPageTab),
@@ -666,7 +681,9 @@ void render_page_jump()
                            s_page_jump_show_sort, true);
     }
     if (s_page_jump_show_sort && s_page_jump_has_sort) render_sort_locations();
-    else render_page_entry();
+    else
+#endif
+        render_page_entry();
 }
 
 } // namespace lyra::gui::internal

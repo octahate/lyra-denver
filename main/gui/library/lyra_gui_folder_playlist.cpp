@@ -1,6 +1,10 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "../lyra_gui_internal.h"
 
+#if defined(LYRA_PLATFORM_DENVER)
+#include "lyra_denver_catalog.h"
+#endif
+
 namespace lyra::gui::internal {
 char s_folder_playlist_path[lyra::media::kMaxPath]{};
 
@@ -15,11 +19,15 @@ void open_folder_playlist(const char *path)
 
 void render_folder_playlist()
 {
+#if defined(LYRA_PLATFORM_DENVER)
+    const char *name = lyra::media::denver_browser_name(s_folder_playlist_path, false);
+#else
     const char *name = std::strrchr(s_folder_playlist_path, '/');
-    make_header(name ? name + 1 : s_folder_playlist_path, View::Folders, true);
+    name = name ? name + 1 : s_folder_playlist_path;
+#endif
+    make_header(name, View::Folders, true);
     lv_obj_t *list = make_scroll_body(72);
-    auto *indices = static_cast<size_t *>(heap_caps_malloc(
-        lyra::media::kMaxTracks * sizeof(size_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    auto *indices = allocate_queue_indices();
     if (!indices) {
         make_label(list, tr(lyra::i18n::StringId::FileMemoryError), kTextMuted);
         return;
@@ -28,7 +36,7 @@ void render_folder_playlist()
     const esp_err_t result = lyra::media::load_playlist_file(s_folder_playlist_path,
         indices, lyra::media::kMaxTracks, &count);
     if (result != ESP_OK || !count) {
-        heap_caps_free(indices);
+        free_queue_indices(indices);
         make_label(list, tr(result == ESP_OK ? lyra::i18n::StringId::PlaylistNoPlayableFiles :
             result == ESP_ERR_INVALID_SIZE ? lyra::i18n::StringId::PlaylistTooManyFiles :
                                             lyra::i18n::StringId::FileReadFailed), kTextMuted);
@@ -38,7 +46,7 @@ void render_folder_playlist()
     // queue copy before navigation destroys this screen.
     lv_obj_set_user_data(list, reinterpret_cast<void *>(uintptr_t(count)));
     lv_obj_add_event_cb(list, [](lv_event_t *event) {
-        heap_caps_free(lv_event_get_user_data(event));
+        free_queue_indices(static_cast<size_t *>(lv_event_get_user_data(event)));
     }, LV_EVENT_DELETE, indices);
     const size_t pages = (count + lyra::media::kTrackPageSize - 1) / lyra::media::kTrackPageSize;
     s_list_page = std::min(s_list_page, pages - 1);

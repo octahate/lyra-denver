@@ -4,7 +4,16 @@
  */
 
 #include "../lyra_gui_internal.h"
+#if !defined(LYRA_PLATFORM_DENVER)
 #include "lyra_board_pins.h"
+#else
+#include "../../lyra_gui_navigation.h"
+#include <stdlib.h>
+#ifndef heap_caps_malloc
+#define heap_caps_malloc(sz, cap) malloc(sz)
+#define heap_caps_free(ptr) free(ptr)
+#endif
+#endif
 
 namespace lyra::gui::internal {
 
@@ -69,20 +78,6 @@ const char *clock_dst_name()
 
 } // namespace
 
-void format_clock_time(const lyra::clock::DateTime &value, char *output, size_t capacity)
-{
-    if (!output || capacity == 0) return;
-    if (s_use_24_hour) {
-        std::snprintf(output, capacity, "%02d:%02d", value.hour, value.minute);
-        return;
-    }
-    const bool pm = value.hour >= 12;
-    int hour = value.hour % 12;
-    if (hour == 0) hour = 12;
-    std::snprintf(output, capacity, "%d:%02d %s", hour, value.minute,
-                  tr(pm ? lyra::i18n::StringId::Pm : lyra::i18n::StringId::Am));
-}
-
 void format_clock_date_time(const lyra::clock::DateTime &value,
                             char *output, size_t capacity)
 {
@@ -111,7 +106,7 @@ void toggle_bool_cb(lv_event_t *event)
     bool *value = static_cast<bool *>(lv_obj_get_user_data(toggle));
     if (!is_standard_theme() && value == &s_dark_mode) return;
     *value = !*value;
-    if (value == &s_gapless || value == &s_replay_gain || value == &s_quick_seek) {
+    if (value == &s_gapless || value == &s_replay_gain || value == &s_quick_seek || value == &s_spectrum_enabled) {
         save_user_settings();
         if (value == &s_replay_gain) apply_replay_gain_to_current_track();
     }
@@ -225,6 +220,10 @@ void render_theme_options()
 {
     make_header(tr(lyra::i18n::StringId::Theme), View::DisplaySettings, true);
     lv_obj_t *body = make_scroll_body(72);
+#if defined(LYRA_PLATFORM_DENVER)
+    lv_obj_add_flag(body, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_clear_flag(body, LV_OBJ_FLAG_SCROLL_CHAIN_VER);
+#endif
     for (uintptr_t selection = 0; selection < static_cast<uintptr_t>(Theme::Count); ++selection) {
         const Theme theme = static_cast<Theme>(selection);
         const bool active = s_theme == theme;
@@ -232,7 +231,10 @@ void render_theme_options()
             306, 62, active ? kAccentSurface : kSurface, 6, true);
         lv_obj_t *label = make_label(row,
             theme_name(theme),
-            active ? kAccent : kTextPrimary);
+            kTextPrimary);
+#if defined(LYRA_PLATFORM_DENVER)
+        lv_obj_add_flag(row, LV_OBJ_FLAG_SCROLL_CHAIN_VER);
+#endif
         make_marquee(label, 250);
         lv_obj_align(label, LV_ALIGN_LEFT_MID, 12, 0);
         if (active) {
@@ -796,17 +798,17 @@ void render_clock_settings()
     lv_obj_t *summary_label = make_label(summary, summary_value, kAccent);
     lv_obj_align(summary_label, LV_ALIGN_LEFT_MID, 12, 12);
 
-    lv_obj_t *time = make_row(body, 64, LV_SYMBOL_SETTINGS,
+    lv_obj_t *time = make_row(body, 64, LV_SYMBOL_BELL,
                               tr(lyra::i18n::StringId::SetTime), nullptr,
                               View::ClockTimeSettings, 54);
     lv_obj_remove_event_cb(time, route_cb);
     lv_obj_add_event_cb(time, clock_time_settings_cb, LV_EVENT_CLICKED, nullptr);
-    lv_obj_t *date = make_row(body, 122, LV_SYMBOL_SETTINGS,
+    lv_obj_t *date = make_row(body, 122, LV_SYMBOL_EDIT,
                               tr(lyra::i18n::StringId::SetDate), nullptr,
                               View::ClockDateSettings, 54);
     lv_obj_remove_event_cb(date, route_cb);
     lv_obj_add_event_cb(date, clock_date_settings_cb, LV_EVENT_CLICKED, nullptr);
-    lv_obj_t *date_format = make_row(body, 180, LV_SYMBOL_SETTINGS,
+    lv_obj_t *date_format = make_row(body, 180, LV_SYMBOL_DIRECTORY,
                                      tr(lyra::i18n::StringId::DateFormat),
                                      clock_date_format_name(), View::ClockSettings, 54);
     lv_obj_remove_event_cb(date_format, route_cb);
@@ -816,7 +818,7 @@ void render_clock_settings()
                                      clock_time_format_name(), View::ClockSettings, 54);
     lv_obj_remove_event_cb(time_format, route_cb);
     lv_obj_add_event_cb(time_format, clock_time_format_cb, LV_EVENT_CLICKED, nullptr);
-    lv_obj_t *dst = make_row(body, 296, LV_SYMBOL_SETTINGS,
+    lv_obj_t *dst = make_row(body, 296, LV_SYMBOL_REFRESH,
                              tr(lyra::i18n::StringId::DaylightSaving), clock_dst_name(),
                              View::ClockSettings, 54);
     lv_obj_remove_event_cb(dst, route_cb);
@@ -940,12 +942,20 @@ void render_settings_menu()
     if (is_zeno_theme()) { render_zeno_settings(); return; }
     make_header(tr(lyra::i18n::StringId::Settings), View::Menu, true);
     lv_obj_t *body = make_scroll_body(72);
-    make_row(body, 0, LV_SYMBOL_PLAY, tr(lyra::i18n::StringId::Playback), nullptr, View::PlaybackSettings, 54);
-    make_row(body, 58, LV_SYMBOL_VOLUME_MID, tr(lyra::i18n::StringId::Sound), nullptr, View::SoundSettings, 54);
-    make_row(body, 116, LV_SYMBOL_IMAGE, tr(lyra::i18n::StringId::Display), nullptr, View::DisplaySettings, 54);
-    make_row(body, 174, LV_SYMBOL_LIST, tr(lyra::i18n::StringId::Sorting), nullptr, View::SortingSettings, 54);
-    make_row(body, 232, LV_SYMBOL_SETTINGS, tr(lyra::i18n::StringId::System), nullptr, View::SystemSettings, 54);
-    make_row(body, 290, LV_SYMBOL_WARNING, tr(lyra::i18n::StringId::About), nullptr, View::About, 54);
+    int y = 0;
+    make_row(body, y, LV_SYMBOL_PLAY, tr(lyra::i18n::StringId::Playback), nullptr, View::PlaybackSettings, 54);
+    y += 58;
+#if !defined(LYRA_PLATFORM_DENVER)
+    make_row(body, y, LV_SYMBOL_VOLUME_MID, tr(lyra::i18n::StringId::Sound), nullptr, View::SoundSettings, 54);
+    y += 58;
+#endif
+    make_row(body, y, LV_SYMBOL_IMAGE, tr(lyra::i18n::StringId::Display), nullptr, View::DisplaySettings, 54);
+    y += 58;
+    make_row(body, y, LV_SYMBOL_LIST, tr(lyra::i18n::StringId::Sorting), nullptr, View::SortingSettings, 54);
+    y += 58;
+    make_row(body, y, LV_SYMBOL_SETTINGS, tr(lyra::i18n::StringId::System), nullptr, View::SystemSettings, 54);
+    y += 58;
+    make_row(body, y, LV_SYMBOL_WARNING, tr(lyra::i18n::StringId::About), nullptr, View::About, 54);
 }
 
 void make_scan_overlay()
@@ -996,65 +1006,21 @@ void setup_scan_now_cb(lv_event_t *)
     make_scan_overlay();
 }
 
-void save_active_queue_snapshot(const lyra::audio::Status &audio_status)
+#if defined(LYRA_PLATFORM_DENVER)
+#if !defined(LYRA_PLATFORM_DENVER)
+void firmware_update_cb(lv_event_t *) {}
+#endif
+void confirm_power_action_cb(lv_event_t *event)
 {
-    if (!s_has_active_queue) return;
-    const size_t count = playback_queue_count();
-    size_t current = 0;
-    if (count == 0 || !current_queue_position(&current)) return;
-    const int64_t snapshot_started_us = esp_timer_get_time();
-    ESP_LOGI(kTag, "saving shutdown queue snapshot: tracks=%u",
-             static_cast<unsigned>(count));
-
-    uint32_t playback_position_ms = s_saved_playback_position_pending ?
-                                    s_saved_playback_position_ms : 0;
-    if (!s_saved_playback_position_pending && audio_status.playing && !audio_status.eof &&
-        audio_status.last_error == ESP_OK) {
-        auto *current_track = static_cast<lyra::media::Track *>(heap_caps_malloc(
-            sizeof(lyra::media::Track), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-        if (!current_track) {
-            current_track = static_cast<lyra::media::Track *>(heap_caps_malloc(
-                sizeof(lyra::media::Track), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
-        }
-        if (current_track && lyra::media::track_at(s_current_track, current_track) &&
-            std::strcmp(audio_status.path, current_track->path) == 0) {
-            playback_position_ms = audio_status.position_ms;
-            if (audio_status.duration_ms > 0 && playback_position_ms > audio_status.duration_ms) {
-                playback_position_ms = audio_status.duration_ms;
-            }
-        }
-        heap_caps_free(current_track);
-    }
-
-    auto *tracks = static_cast<size_t *>(heap_caps_malloc(
-        count * sizeof(size_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    if (!tracks) {
-        tracks = static_cast<size_t *>(heap_caps_malloc(
-            count * sizeof(size_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
-    }
-    if (!tracks) {
-        ESP_LOGW(kTag, "could not allocate queue snapshot");
-        return;
-    }
-    bool complete = true;
-    for (size_t position = 0; position < count; ++position) {
-        if (!queue_track_at(position, &tracks[position])) {
-            complete = false;
-            break;
-        }
-    }
-    const esp_err_t result = complete ?
-        lyra::media::save_queue_snapshot(tracks, count, current, playback_position_ms) : ESP_FAIL;
-    heap_caps_free(tracks);
-    ESP_LOGI(kTag, "shutdown queue snapshot finished: tracks=%u elapsed=%u ms result=%s",
-             static_cast<unsigned>(count),
-             static_cast<unsigned>((esp_timer_get_time() - snapshot_started_us) / 1000),
-             esp_err_to_name(result));
-    if (result != ESP_OK) {
-        ESP_LOGW(kTag, "could not save queue snapshot: %s", esp_err_to_name(result));
+    const PowerAction action = static_cast<PowerAction>(
+        reinterpret_cast<uintptr_t>(lv_event_get_user_data(event)));
+    if (action == PowerAction::PowerOff) {
+        lyra_board_display_set_brightness(0);
+    } else {
+        ::lyra_gui_platform_back();
     }
 }
-
+#else
 void power_action_task(void *context)
 {
     const PowerAction action = static_cast<PowerAction>(reinterpret_cast<uintptr_t>(context));
@@ -1149,6 +1115,7 @@ void confirm_power_action_cb(lv_event_t *event)
         render(View::SystemSettings);
     }
 }
+#endif
 
 void cancel_power_action_cb(lv_event_t *event)
 {
@@ -1270,30 +1237,36 @@ void render_database_storage()
 {
     make_header(tr(lyra::i18n::StringId::DatabaseStorage), View::SystemSettings, true);
     lv_obj_t *body = make_scroll_body(72);
-    lv_obj_t *playlists = make_row(body, 0, LV_SYMBOL_LIST,
+    int y = 0;
+    lv_obj_t *playlists = make_row(body, y, LV_SYMBOL_LIST,
                                    tr(lyra::i18n::StringId::ClearPlaylists),
                                    tr(lyra::i18n::StringId::RemovePlaylistsFavorites),
                                    View::DatabaseStorage, 62);
     lv_obj_remove_event_cb(playlists, route_cb);
     lv_obj_add_event_cb(playlists, database_action_cb, LV_EVENT_CLICKED,
                         reinterpret_cast<void *>(static_cast<uintptr_t>(DatabaseAction::Playlists)));
-    lv_obj_t *artwork = make_row(body, 66, LV_SYMBOL_IMAGE,
+    y += 66;
+#if !defined(LYRA_PLATFORM_DENVER)
+    lv_obj_t *artwork = make_row(body, y, LV_SYMBOL_IMAGE,
                                  tr(lyra::i18n::StringId::ClearAlbumArtCache),
                                  tr(lyra::i18n::StringId::RemoveLargeDecodedCovers),
                                  View::DatabaseStorage, 62);
     lv_obj_remove_event_cb(artwork, route_cb);
     lv_obj_add_event_cb(artwork, database_action_cb, LV_EVENT_CLICKED,
                         reinterpret_cast<void *>(static_cast<uintptr_t>(DatabaseAction::Artwork)));
-    lv_obj_t *all = make_row(body, 132, LV_SYMBOL_WARNING,
+    y += 66;
+#endif
+    lv_obj_t *all = make_row(body, y, LV_SYMBOL_WARNING,
                              tr(lyra::i18n::StringId::ClearAllDatabases),
                              tr(lyra::i18n::StringId::RescanRequired), View::DatabaseStorage, 62);
     lv_obj_set_style_bg_color(all, kDangerSurface, 0);
     lv_obj_remove_event_cb(all, route_cb);
     lv_obj_add_event_cb(all, database_action_cb, LV_EVENT_CLICKED,
                         reinterpret_cast<void *>(static_cast<uintptr_t>(DatabaseAction::All)));
+    y += 82;
     if (s_database_status[0]) {
         lv_obj_t *status = make_label(body, s_database_status, kAccent);
-        lv_obj_align(status, LV_ALIGN_TOP_MID, 0, 214);
+        lv_obj_align(status, LV_ALIGN_TOP_MID, 0, y);
     }
 }
 
@@ -1306,19 +1279,33 @@ void render_settings_page(View view)
     make_header(title, View::Settings, true);
     lv_obj_t *body = make_scroll_body(72);
     if (view == View::PlaybackSettings) {
+#if defined(LYRA_PLATFORM_DENVER)
+        make_setting_toggle(body, 0, "Skip track delay", nullptr, &s_gapless);
+#else
         make_setting_toggle(body, 0, tr(lyra::i18n::StringId::GaplessPlayback), nullptr, &s_gapless);
+#endif
         make_setting_toggle(body, 66, tr(lyra::i18n::StringId::ReplayGain), nullptr, &s_replay_gain);
         make_setting_toggle(body, 132, tr(lyra::i18n::StringId::QuickSeek), nullptr, &s_quick_seek);
+#if defined(LYRA_PLATFORM_DENVER)
+        make_setting_toggle(body, 198, "Spectrum Visualizer", "Show 4 audio bars in Now Playing", &s_spectrum_enabled);
+#else
         make_row(body, 198, LV_SYMBOL_LOOP, tr(lyra::i18n::StringId::Crossfade), nullptr, View::CrossfadeOptions, 54);
         make_row(body, 256, LV_SYMBOL_WARNING, tr(lyra::i18n::StringId::SleepTimer), nullptr, View::SleepTimerOptions, 54);
+#endif
     } else if (view == View::SoundSettings) {
         make_volume_control(body, 0);
+#if !defined(LYRA_PLATFORM_DENVER)
         make_setting_toggle(body, 92, tr(lyra::i18n::StringId::OnBoardSpeaker),
                             tr(lyra::i18n::StringId::AlsoBuiltInSpeaker),
                             &s_speaker_output_enabled);
         make_row(body, 158, LV_SYMBOL_SETTINGS, tr(lyra::i18n::StringId::EqPreset),
                  equalizer_preset_name(s_equalizer_preset), View::Equalizer, 62);
+#endif
     } else if (view == View::DisplaySettings) {
+#if defined(LYRA_PLATFORM_DENVER)
+        lv_obj_add_flag(body, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_clear_flag(body, LV_OBJ_FLAG_SCROLL_CHAIN_VER);
+#endif
         make_row(body, 0, LV_SYMBOL_SETTINGS, tr(lyra::i18n::StringId::Theme),
                  theme_name(s_theme),
                  View::ThemeOptions, 62);
@@ -1339,6 +1326,9 @@ void render_settings_page(View view)
         }
         make_setting_toggle(body, next_y, tr(lyra::i18n::StringId::VirtualControls),
                             tr(lyra::i18n::StringId::ShowBottomNavigation), &s_show_nav);
+#if defined(LYRA_PLATFORM_DENVER)
+        lv_obj_set_style_pad_bottom(body, 10, 0);
+#else
         make_brightness_control(body, next_y + 66);
         lv_obj_t *screen_timeout = make_row(body, next_y + 158, LV_SYMBOL_POWER,
                                              tr(lyra::i18n::StringId::ScreenTimeout),
@@ -1346,29 +1336,53 @@ void render_settings_page(View view)
                                              View::DisplaySettings, 62);
         lv_obj_remove_event_cb(screen_timeout, route_cb);
         lv_obj_set_style_opa(screen_timeout, LV_OPA_60, 0);
+#endif
     } else {
         const lyra::media::Status status = lyra::media::status();
         char sd_status[64];
         if (status.mounted) {
+#if defined(LYRA_PLATFORM_DENVER)
+            const uint32_t mb = static_cast<uint32_t>(status.free_bytes >> 20);
+            if (mb >= 1024) {
+                const uint32_t gb_whole = mb / 1024;
+                const uint32_t gb_tenth = (mb % 1024) * 10 / 1024;
+                std::snprintf(sd_status, sizeof(sd_status), "%u.%u GB Free", gb_whole, gb_tenth);
+            } else {
+                std::snprintf(sd_status, sizeof(sd_status), "%u MB Free", mb);
+            }
+#else
             format_float(lyra::i18n::StringId::MountedFree,
                          static_cast<double>(status.free_bytes) / (1024.0 * 1024.0 * 1024.0),
                          sd_status, sizeof(sd_status));
+#endif
         } else {
             format_text(lyra::i18n::StringId::NotMounted,
                         esp_err_to_name(status.last_error), sd_status, sizeof(sd_status));
         }
-        make_row(body, 0, LV_SYMBOL_SETTINGS, tr(lyra::i18n::StringId::Language),
+        int y = 0;
+#if !defined(LYRA_PLATFORM_DENVER)
+        make_row(body, y, LV_SYMBOL_SETTINGS, tr(lyra::i18n::StringId::Language),
                  lyra::i18n::language_name(lyra::i18n::current_language()),
                  View::LanguageOptions, 62);
+        y += 66;
         char clock_text[32];
         format_clock_date_time(lyra::clock::now(), clock_text, sizeof(clock_text));
-        lv_obj_t *clock = make_row(body, 66, LV_SYMBOL_SETTINGS,
+        lv_obj_t *clock = make_row(body, y, LV_SYMBOL_SETTINGS,
                                    tr(lyra::i18n::StringId::TimeAndDate), clock_text,
                                    View::ClockSettings, 62);
         lv_obj_remove_event_cb(clock, route_cb);
         lv_obj_add_event_cb(clock, clock_settings_cb, LV_EVENT_CLICKED, nullptr);
-        make_row(body, 132, LV_SYMBOL_SD_CARD, tr(lyra::i18n::StringId::MicroSdCard),
-                 sd_status, View::SystemSettings, 62);
+        y += 66;
+#endif
+        lv_obj_t *sd_row = make_row(body, y, LV_SYMBOL_SD_CARD,
+                                   tr(lyra::i18n::StringId::MicroSdCard),
+                                   sd_status, View::SystemSettings, 62);
+#if defined(LYRA_PLATFORM_DENVER)
+        lv_obj_remove_event_cb(sd_row, route_cb);
+#else
+        (void)sd_row;
+#endif
+        y += 66;
         char scan_status[48];
         if (status.scanning) {
             copy_ui_text(scan_status, sizeof(scan_status), tr(lyra::i18n::StringId::ScanningMicroSd));
@@ -1378,34 +1392,42 @@ void render_settings_page(View view)
             format_count(lyra::i18n::StringId::IndexedTracks,
                          static_cast<uint32_t>(status.track_count), scan_status, sizeof(scan_status));
         }
-        lv_obj_t *scan = make_row(body, 198, LV_SYMBOL_REFRESH,
+        lv_obj_t *scan = make_row(body, y, LV_SYMBOL_REFRESH,
                                   tr(lyra::i18n::StringId::ScanMusicLibrary), scan_status,
                                   View::SystemSettings, 62);
         lv_obj_remove_event_cb(scan, route_cb);
         lv_obj_add_event_cb(scan, scan_library_cb, LV_EVENT_CLICKED, nullptr);
-        make_row(body, 264, LV_SYMBOL_DRIVE, tr(lyra::i18n::StringId::DatabaseStorage),
+        y += 66;
+        make_row(body, y, LV_SYMBOL_DRIVE, tr(lyra::i18n::StringId::DatabaseStorage),
                  tr(lyra::i18n::StringId::ManagePlaylistsLibrary),
                  View::DatabaseStorage, 62);
-        make_artwork_setting_toggle(body, 330, tr(lyra::i18n::StringId::SdAlbumArtCache),
+        y += 66;
+#if !defined(LYRA_PLATFORM_DENVER)
+        make_artwork_setting_toggle(body, y, tr(lyra::i18n::StringId::SdAlbumArtCache),
                                     tr(lyra::i18n::StringId::AllowOversizedJpeg),
                                     status.artwork_sd_cache_enabled, ArtworkSetting::SdCache);
-        make_artwork_setting_toggle(body, 396, tr(lyra::i18n::StringId::AlbumArt320),
+        y += 66;
+        make_artwork_setting_toggle(body, y, tr(lyra::i18n::StringId::AlbumArt320),
                                     tr(lyra::i18n::StringId::AlbumArt240WhenDisabled),
                                     status.artwork_size == lyra::media::kLargeArtworkSize,
                                     ArtworkSetting::Size320);
-        lv_obj_t *reboot = make_row(body, 462, LV_SYMBOL_REFRESH,
+        y += 66;
+        lv_obj_t *reboot = make_row(body, y, LV_SYMBOL_REFRESH,
                                     tr(lyra::i18n::StringId::Reboot),
                                     tr(lyra::i18n::StringId::SafelyRestartLyra),
                                     View::SystemSettings, 62);
         lv_obj_remove_event_cb(reboot, route_cb);
         lv_obj_add_event_cb(reboot, reboot_cb, LV_EVENT_CLICKED, nullptr);
-        lv_obj_t *power_off = make_row(body, 528, LV_SYMBOL_POWER,
+        y += 66;
+        lv_obj_t *power_off = make_row(body, y, LV_SYMBOL_POWER,
                                        tr(lyra::i18n::StringId::PowerOff),
                                        tr(lyra::i18n::StringId::SafelyUnmountAndSleep),
                                        View::SystemSettings, 62);
         lv_obj_remove_event_cb(power_off, route_cb);
         lv_obj_add_event_cb(power_off, power_off_cb, LV_EVENT_CLICKED, nullptr);
-        lv_obj_t *factory_reset = make_row(body, 594, LV_SYMBOL_WARNING,
+        y += 66;
+#endif
+        lv_obj_t *factory_reset = make_row(body, y, LV_SYMBOL_WARNING,
                                            tr(lyra::i18n::StringId::FactoryReset),
                                            tr(lyra::i18n::StringId::FactoryResetDescription),
                                            View::SystemSettings, 62);
@@ -1415,10 +1437,49 @@ void render_settings_page(View view)
     }
 }
 
+#if defined(LYRA_PLATFORM_DENVER)
+extern "C" bool denver_write_diagnostic_log(void);
+extern "C" uint32_t denver_get_diagnostic_text(char *out, uint32_t capacity);
+#endif
+
 void render_about()
 {
     make_header(tr(lyra::i18n::StringId::About), View::Settings, true);
     lv_obj_t *body = make_scroll_body(72);
+    int licenses_y = 353;
+#if defined(LYRA_PLATFORM_DENVER)
+    lv_obj_add_flag(body, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_clear_flag(body, LV_OBJ_FLAG_SCROLL_CHAIN_VER);
+    lv_obj_t *logo = make_label(body, "Lyra Denver Edition", kTextPrimary);
+    lv_obj_align(logo, LV_ALIGN_TOP_MID, 0, 18);
+    lv_obj_t *platform_name = make_label(body, "AX3295B OpenRISC OR1K", kTextPrimary);
+    lv_obj_align(platform_name, LV_ALIGN_TOP_MID, 0, 46);
+    lv_obj_t *firmware_version = make_label(body, "2.0-Denver (Unicode 12)", kTextMuted);
+    lv_obj_align(firmware_version, LV_ALIGN_TOP_MID, 0, 72);
+
+    lv_obj_t *dump_btn = make_button(body, 20, 105, 200, 36, kSurfaceRaised, 6);
+    lv_obj_t *dump_lbl = make_label(dump_btn, "Dump Log to SD", kTextPrimary);
+    lv_obj_center(dump_lbl);
+    lv_obj_add_event_cb(dump_btn, [](lv_event_t *e) {
+        const bool saved = denver_write_diagnostic_log();
+        auto *lbl = static_cast<lv_obj_t *>(lv_event_get_user_data(e));
+        if (lbl) set_label_text_if_changed(lbl, saved ? "Saved to LYRALOG.TXT" : "Log unavailable");
+    }, LV_EVENT_CLICKED, dump_lbl);
+
+    char diag_text[1536];
+    denver_get_diagnostic_text(diag_text, sizeof(diag_text));
+    lv_obj_t *diag_label = make_label(body, diag_text, kTextSecondary);
+    lv_obj_set_pos(diag_label, 8, 155);
+    lv_obj_set_width(diag_label, 296);
+    lv_label_set_long_mode(diag_label, LV_LABEL_LONG_MODE_WRAP);
+    lv_obj_clear_flag(diag_label, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_height(diag_label, LV_SIZE_CONTENT);
+    lv_obj_update_layout(body);
+    // LVGL measures the wrapped label in physical pixels. Convert its
+    // bottom back to the logical coordinates used by the button helpers.
+    licenses_y = 175 + ((::lv_obj_get_height)(diag_label) * 3 + 1) / 2;
+    lv_obj_set_style_pad_bottom(body, 12, 0);
+#else
     if (load_brand_logo()) {
         lv_obj_t *logo = lv_image_create(body);
         lv_image_set_src(logo, &s_brand_logo_descriptor);
@@ -1457,7 +1518,8 @@ void render_about()
     lv_obj_t *update_label = make_label(update, tr(lyra::i18n::StringId::FirmwareUpdate), kTextPrimary);
     lv_obj_center(update_label);
     lv_obj_add_event_cb(update, firmware_update_cb, LV_EVENT_CLICKED, nullptr);
-    lv_obj_t *licenses = make_button(body, 36, 353, 248, 48, kSurface, 7, true);
+#endif
+    lv_obj_t *licenses = make_button(body, 36, licenses_y, 248, 48, kSurface, 7, true);
     lv_obj_t *licenses_label = make_label(licenses, tr(lyra::i18n::StringId::Licenses), kTextPrimary);
     lv_obj_center(licenses_label);
     add_route(licenses, View::Licenses);

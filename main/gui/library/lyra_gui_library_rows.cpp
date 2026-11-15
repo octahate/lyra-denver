@@ -5,6 +5,10 @@
 
 #include "../lyra_gui_internal.h"
 
+#if defined(LYRA_PLATFORM_DENVER)
+#include "lyra_denver_catalog.h"
+#endif
+
 namespace lyra::gui::internal {
 
 namespace {
@@ -58,17 +62,14 @@ void add_queue_source_cb(lv_event_t *event, QueueInsertMode mode)
     lv_event_stop_bubbling(event);
     auto *source = static_cast<QueueAddSource *>(lv_event_get_user_data(event));
     if (!source) return;
-    auto *tracks = static_cast<size_t *>(heap_caps_malloc(
-        lyra::media::kMaxTracks * sizeof(size_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    if (!tracks) {
-        tracks = static_cast<size_t *>(heap_caps_malloc(
-            lyra::media::kMaxTracks * sizeof(size_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
-    }
+    size_t single_track;
+    const size_t capacity = source->kind == QueueAddSourceKind::Track ? 1 : lyra::media::kMaxTracks;
+    auto *tracks = capacity == 1 ? &single_track : allocate_queue_indices(capacity);
     size_t count = 0;
     const bool collected = tracks && collect_queue_add_tracks(
-        *source, tracks, lyra::media::kMaxTracks, &count);
+        *source, tracks, capacity, &count);
     const bool added = collected && add_tracks_to_queue(tracks, count, mode);
-    heap_caps_free(tracks);
+    if (tracks != &single_track) free_queue_indices(tracks);
     if (s_queue_add_popup) lv_obj_delete(s_queue_add_popup);
     if (!added) show_notice(tr(lyra::i18n::StringId::Queue),
                             tr(lyra::i18n::StringId::QueueAddFailed));
@@ -186,14 +187,13 @@ void play_track_from_row(size_t track_index, bool force_single)
     size_t *folder_queue = nullptr;
     size_t folder_count = 0;
     if (!force_single && (s_view == View::Folders || s_view == View::FolderDetail)) {
-        folder_queue = static_cast<size_t *>(heap_caps_malloc(
-            lyra::media::kMaxTracks * sizeof(size_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        folder_queue = allocate_queue_indices();
         size_t total = 0;
         if (folder_queue) folder_count = lyra::media::folder_tracks(
             s_folder_path, 0, folder_queue, lyra::media::kMaxTracks, &total);
         if (!folder_queue || !folder_count || folder_count != total ||
             std::find(folder_queue, folder_queue + folder_count, track_index) == folder_queue + folder_count) {
-            heap_caps_free(folder_queue);
+            free_queue_indices(folder_queue);
             show_notice(tr(lyra::i18n::StringId::Queue), tr(lyra::i18n::StringId::QueueAddFailed));
             return;
         }
@@ -395,6 +395,18 @@ void make_file_row(lv_obj_t *parent, int y, size_t track_index, int height)
     if (!lyra::media::track_at(track_index, &track)) return;
     const char *filename = std::strrchr(track.path, '/');
     filename = filename ? filename + 1 : track.path;
+#if defined(LYRA_PLATFORM_DENVER)
+    char display[lyra::media::kMaxName + 5];
+    if (const char *stem = lyra::media::denver_track_filename_stem(track_index)) {
+        const char *extension = std::strrchr(filename, '.');
+        if (extension && std::strchr(filename, '~') &&
+            std::strlen(stem) == static_cast<size_t>(extension - filename) &&
+            !std::strncmp(filename, stem, extension - filename) && track.title[0])
+            stem = track.title;
+        std::snprintf(display, sizeof(display), "%s%s", stem, extension ? extension : "");
+        filename = display;
+    }
+#endif
     lv_obj_t *row = make_button(parent, 7, y, 306, height, kSurface, 5, true);
     lv_obj_t *icon = make_label(row, LV_SYMBOL_FILE, s_neon_hud ? kTextSecondary : kAccent);
     lv_obj_align(icon, LV_ALIGN_LEFT_MID, 12, 0);
@@ -402,6 +414,16 @@ void make_file_row(lv_obj_t *parent, int y, size_t track_index, int height)
     make_marquee(name, s_queue_add_mode ? 202 : 251);
     lv_obj_align(name, LV_ALIGN_LEFT_MID, 43, -9);
     char size[24];
+#if defined(LYRA_PLATFORM_DENVER)
+    if (track.size_bytes < 1024u * 1024u) {
+        std::snprintf(size, sizeof(size), "%u KB",
+                      static_cast<unsigned>((track.size_bytes + 512u) / 1024u));
+    } else {
+        const uint32_t tenths = static_cast<uint32_t>((track.size_bytes * 10ull + 524288ull) >> 20);
+        std::snprintf(size, sizeof(size), "%u.%u MB",
+                      static_cast<unsigned>(tenths / 10u), static_cast<unsigned>(tenths % 10u));
+    }
+#else
     if (track.size_bytes < 1024u * 1024u) {
         format_float(lyra::i18n::StringId::SizeKilobytesWhole,
                      track.size_bytes / 1024.0, size, sizeof(size));
@@ -409,6 +431,7 @@ void make_file_row(lv_obj_t *parent, int y, size_t track_index, int height)
         format_float(lyra::i18n::StringId::SizeMegabytes,
                      track.size_bytes / (1024.0 * 1024.0), size, sizeof(size));
     }
+#endif
     lv_obj_t *size_label = make_label(row, size, kTextSecondary);
     lv_obj_align(size_label, LV_ALIGN_LEFT_MID, 43, 11);
     add_track_route(row, track_index);

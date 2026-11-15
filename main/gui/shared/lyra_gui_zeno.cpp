@@ -355,15 +355,25 @@ void render_zeno_settings()
 {
     make_header(tr(lyra::i18n::StringId::Settings), View::Menu, true);
     lv_obj_t *body = make_scroll_body(72);
-    choice(body, 0, LV_SYMBOL_IMAGE, tr(lyra::i18n::StringId::Theme), View::ThemeOptions, theme_name(s_theme));
-    choice(body, 56, LV_SYMBOL_SETTINGS, tr(lyra::i18n::StringId::Language), View::LanguageOptions,
+    int y = 0;
+    choice(body, y, LV_SYMBOL_IMAGE, tr(lyra::i18n::StringId::Theme), View::ThemeOptions, theme_name(s_theme));
+    y += 56;
+    choice(body, y, LV_SYMBOL_SETTINGS, tr(lyra::i18n::StringId::Language), View::LanguageOptions,
         lyra::i18n::language_name(lyra::i18n::current_language()));
-    choice(body, 112, LV_SYMBOL_IMAGE, tr(lyra::i18n::StringId::Display), View::DisplaySettings);
-    choice(body, 168, LV_SYMBOL_PLAY, tr(lyra::i18n::StringId::Playback), View::PlaybackSettings);
-    choice(body, 224, LV_SYMBOL_VOLUME_MID, tr(lyra::i18n::StringId::Sound), View::SoundSettings);
-    choice(body, 280, LV_SYMBOL_WARNING, tr(lyra::i18n::StringId::About), View::About);
-    choice(body, 336, LV_SYMBOL_LIST, tr(lyra::i18n::StringId::Sorting), View::SortingSettings);
-    choice(body, 392, LV_SYMBOL_SETTINGS, tr(lyra::i18n::StringId::System), View::SystemSettings);
+    y += 56;
+    choice(body, y, LV_SYMBOL_IMAGE, tr(lyra::i18n::StringId::Display), View::DisplaySettings);
+    y += 56;
+    choice(body, y, LV_SYMBOL_PLAY, tr(lyra::i18n::StringId::Playback), View::PlaybackSettings);
+    y += 56;
+#if !defined(LYRA_PLATFORM_DENVER)
+    choice(body, y, LV_SYMBOL_VOLUME_MID, tr(lyra::i18n::StringId::Sound), View::SoundSettings);
+    y += 56;
+#endif
+    choice(body, y, LV_SYMBOL_WARNING, tr(lyra::i18n::StringId::About), View::About);
+    y += 56;
+    choice(body, y, LV_SYMBOL_LIST, tr(lyra::i18n::StringId::Sorting), View::SortingSettings);
+    y += 56;
+    choice(body, y, LV_SYMBOL_SETTINGS, tr(lyra::i18n::StringId::System), View::SystemSettings);
 }
 
 void make_zeno_transport(lv_obj_t *parent, int y)
@@ -376,7 +386,11 @@ void make_zeno_transport(lv_obj_t *parent, int y)
         lv_obj_set_style_border_color(button, i == 1 ? kAccent : kDivider, 0);
         lv_obj_t *icon = make_label(button, i == 0 ? LV_SYMBOL_PREV : i == 2 ? LV_SYMBOL_NEXT : LV_SYMBOL_PLAY,
             i == 1 ? kAccent : kTextPrimary);
+#if defined(LYRA_PLATFORM_DENVER)
+        lv_obj_set_style_text_font(icon, lyra::font::ui(), 0);
+#else
         lv_obj_set_style_text_font(icon, &lv_font_montserrat_28, 0);
+#endif
         lv_obj_center(icon);
         if (i == 1) {
             s_play_icon = icon;

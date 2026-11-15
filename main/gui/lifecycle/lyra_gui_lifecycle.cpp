@@ -4,15 +4,78 @@
  */
 
 #include "../lyra_gui_internal.h"
+#if defined(LYRA_PLATFORM_DENVER)
+#include "denver_board.h"
+#endif
 
 namespace lyra::gui::internal {
 
+#if defined(LYRA_PLATFORM_DENVER)
+bool denver_view_available(View view)
+{
+    switch (view) {
+        case View::Menu:
+        case View::Player:
+        case View::TrackInfo:
+        case View::FullscreenInfoArt:
+        case View::Queue:
+        case View::Apps:
+        case View::Calendar:
+        case View::Stopwatch:
+        case View::Timer:
+        case View::Library:
+        case View::LibrarySongs:
+        case View::LibraryArtists:
+        case View::LibraryAlbums:
+        case View::LibraryGenres:
+        case View::LibraryYears:
+        case View::AlbumDetail:
+        case View::ArtistDetail:
+        case View::TrackList:
+        case View::PageJump:
+        case View::Folders:
+        case View::FolderDetail:
+        case View::FolderPlaylist:
+        case View::Playlists:
+        case View::PlaylistDetail:
+        case View::PlaylistAdd:
+        case View::PlaylistCreate:
+        case View::Search:
+        case View::Settings:
+        case View::SortingSettings:
+        case View::SortingOptions:
+        case View::PlaybackSettings:
+        case View::SleepTimerOptions:
+        case View::DisplaySettings:
+        case View::SystemSettings:
+        case View::LanguageOptions:
+        case View::DatabaseStorage:
+        case View::About:
+        case View::Licenses:
+        case View::ThemeOptions:
+            return true;
+        default:
+            return false;
+    }
+}
+#endif
+
 void render(View view)
 {
+#if defined(LYRA_PLATFORM_DENVER)
+    const uint32_t render_started = denver_ticks();
+    if (!denver_view_available(view)) {
+        const char *unavailable = tr(lyra::i18n::StringId::Unavailable);
+        show_notice(unavailable, "This feature is unavailable on Denver.");
+        return;
+    }
+    if (s_view != view) stop_apps_runtime_timers(view);
+#else
     if (s_view != view) stop_apps_runtime_timers(view);
     if (s_view == View::SetupWelcome && view != View::SetupWelcome) {
         stop_setup_welcome_cycle();
     }
+#endif
     if ((s_view == View::Search || s_view == View::PlaylistCreate) && s_view != view) {
         commit_keyboard_preedit();
     }
@@ -30,12 +93,22 @@ void render(View view)
     s_sort_overlay = nullptr;
     s_sort_progress_label = nullptr;
     s_status_time_label = nullptr;
+#if defined(LYRA_PLATFORM_DENVER)
+    uint32_t part_started = denver_ticks();
+#endif
     style_root();
+#if defined(LYRA_PLATFORM_DENVER)
+    denver_step_diag.sub_style_root_ms += denver_ticks() - part_started;
+    part_started = denver_ticks();
+#endif
     const bool setup_view = view == View::SetupWelcome || view == View::SetupLanguage ||
         view == View::SetupClock || view == View::SetupTheme || view == View::SetupScan ||
         view == View::SetupComplete || (s_setup_pending &&
         (view == View::ClockTimeSettings || view == View::ClockDateSettings));
     if (view != View::FullscreenInfoArt && view != View::FileViewer && !setup_view) make_status_bar();
+#if defined(LYRA_PLATFORM_DENVER)
+    denver_step_diag.sub_status_bar_ms += denver_ticks() - part_started;
+#endif
     switch (view) {
         case View::Menu: render_menu(); break;
         case View::Player: render_player(); break;
@@ -43,12 +116,16 @@ void render(View view)
         case View::FullscreenInfoArt: render_fullscreen_info_art(); break;
         case View::Queue: render_queue(); break;
         case View::Apps: render_apps(); break;
+#if !defined(LYRA_PLATFORM_DENVER)
         case View::Calculator: render_calculator(); break;
+#endif
         case View::Calendar: render_calendar(); break;
         case View::Stopwatch: render_stopwatch(); break;
         case View::Timer: render_timer(); break;
+#if !defined(LYRA_PLATFORM_DENVER)
         case View::Photos:
         case View::Ebook: render_app_files(); break;
+#endif
         case View::Library: render_library(); break;
         case View::LibrarySongs: render_library_section(LibraryTab::Songs); break;
         case View::LibraryArtists: render_library_section(LibraryTab::Artists); break;
@@ -59,41 +136,55 @@ void render(View view)
         case View::ArtistDetail: render_artist_detail(); break;
         case View::TrackList: render_track_list(); break;
         case View::PageJump: render_page_jump(); break;
+#if !defined(LYRA_PLATFORM_DENVER)
         case View::FileViewer: render_file_viewer(); break;
+#endif
         case View::FolderPlaylist: render_folder_playlist(); break;
         case View::Folders: render_folders(false); break;
         case View::FolderDetail: render_folders(true); break;
         case View::Playlists: render_playlists(false); break;
         case View::PlaylistDetail: render_playlists(true); break;
-        case View::PlaylistCreate: render_playlist_create(); break;
         case View::PlaylistAdd: render_playlist_add(); break;
+        case View::PlaylistCreate: render_playlist_create(); break;
+        case View::Search: render_search(); break;
+        case View::Settings: render_settings_menu(); break;
+        case View::SortingSettings: render_sorting_settings(); break;
+        case View::SortingOptions: render_sorting_options(); break;
+        case View::PlaybackSettings:
+#if !defined(LYRA_PLATFORM_DENVER)
+        case View::SoundSettings:
+#endif
+        case View::DisplaySettings:
+        case View::SystemSettings: render_settings_page(view); break;
+#if !defined(LYRA_PLATFORM_DENVER)
+        case View::ClockSettings: render_clock_settings(); break;
+        case View::ClockTimeSettings: render_clock_time_settings(); break;
+        case View::ClockDateSettings: render_clock_date_settings(); break;
+#endif
+        case View::LanguageOptions: render_language_options(); break;
+#if !defined(LYRA_PLATFORM_DENVER)
+        case View::CrossfadeOptions: render_crossfade_options(); break;
+        case View::SleepTimerOptions: render_sleep_timer_options(); break;
+#else
+        case View::SleepTimerOptions: render_denver_sleep_timer_options(); break;
+#endif
+        case View::DatabaseStorage: render_database_storage(); break;
+        case View::About: render_about(); break;
+        case View::Licenses: render_licenses(); break;
+        case View::ThemeOptions: render_theme_options(); break;
+#if !defined(LYRA_PLATFORM_DENVER)
         case View::Equalizer: render_equalizer(); break;
         case View::EqualizerPresets: render_equalizer_presets(); break;
-        case View::ThemeOptions: render_theme_options(); break;
         case View::SetupWelcome: render_setup_welcome(); break;
         case View::SetupLanguage: render_setup_language(); break;
         case View::SetupClock: render_setup_clock(); break;
         case View::SetupTheme: render_setup_theme(); break;
         case View::SetupScan: render_setup_scan(); break;
         case View::SetupComplete: render_setup_complete(); break;
-        case View::Search: render_search(); break;
-        case View::Settings: render_settings_menu(); break;
-        case View::SortingSettings: render_sorting_settings(); break;
-        case View::SortingOptions: render_sorting_options(); break;
-        case View::PlaybackSettings:
-        case View::SoundSettings:
-        case View::DisplaySettings:
-        case View::SystemSettings: render_settings_page(view); break;
-        case View::ClockSettings: render_clock_settings(); break;
-        case View::ClockTimeSettings: render_clock_time_settings(); break;
-        case View::ClockDateSettings: render_clock_date_settings(); break;
-        case View::LanguageOptions: render_language_options(); break;
-        case View::CrossfadeOptions: render_crossfade_options(); break;
-        case View::SleepTimerOptions: render_sleep_timer_options(); break;
-        case View::DatabaseStorage: render_database_storage(); break;
-        case View::About: render_about(); break;
         case View::DebugMenu: render_debug_menu(); break;
-        case View::Licenses: render_licenses(); break;
+#else
+        default: break;
+#endif
     }
     if (s_show_nav && !s_setup_pending && view != View::FullscreenInfoArt && view != View::FileViewer &&
         !((is_zeno_theme() || is_aura_theme()) && view == View::Player)) {
@@ -112,6 +203,9 @@ void render(View view)
         if (is_cute_theme()) style_cute_controls(s_screen);
         if (is_aura_theme()) style_aura_controls(s_screen);
     }
+#if defined(LYRA_PLATFORM_DENVER)
+    denver_step_diag.sub_render_ms += denver_ticks() - render_started;
+#endif
 }
 
 bool automatic_track_advance_available()
@@ -362,6 +456,12 @@ void catalog_poll_cb(lv_timer_t *)
         return;
     }
     if (changed && s_view == View::SystemSettings) render(View::SystemSettings);
+#if defined(LYRA_PLATFORM_DENVER)
+    if (changed && !status.scanning && (s_view == View::Folders || s_view == View::FolderDetail)) {
+        render(s_view);
+        return;
+    }
+#endif
     if (sorting_changed &&
         (s_view == View::LibrarySongs || s_view == View::LibraryAlbums ||
          s_view == View::LibraryArtists)) {

@@ -1,9 +1,16 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "../lyra_gui_internal.h"
+#if defined(LYRA_PLATFORM_DENVER)
+#include "lyra_denver_catalog.h"
+#endif
 
 #include <atomic>
 #include <cmath>
 #include <new>
+
+#if defined(LYRA_PLATFORM_DENVER)
+extern "C" const lv_font_t lv_font_montserrat_28;
+#endif
 
 namespace lyra::gui::internal {
 namespace {
@@ -18,6 +25,9 @@ struct FileScan {
     size_t count{};
     bool succeeded{};
     bool refresh_cache{};
+#if defined(LYRA_PLATFORM_DENVER)
+    esp_err_t error{};
+#endif
 };
 
 struct FileScanJob {
@@ -37,11 +47,18 @@ lv_obj_t *s_countdown_status{};
 lv_obj_t *s_file_scan_count{};
 
 struct CalculatorState {
+#if defined(LYRA_PLATFORM_DENVER)
+    int64_t accumulator{};
+#else
     double accumulator{};
+#endif
     char operation{};
     bool waiting_for_operand{};
     char display[24]{"0"};
 } s_calculator;
+
+const lv_font_t *app_large_font() { return &lv_font_montserrat_28; }
+const lv_font_t *app_key_font() { return &lv_font_montserrat_18; }
 
 bool s_stopwatch_running{};
 int64_t s_stopwatch_started_us{};
@@ -68,6 +85,28 @@ void file_scan_progress(void *context, size_t found)
     if (scan) scan->found.store(found, std::memory_order_release);
 }
 
+#if defined(LYRA_PLATFORM_DENVER)
+bool start_file_scan(FileScan *scan, lyra::media::FileKind kind)
+{
+    if (scan->complete.load(std::memory_order_acquire)) return true;
+    scan->running.store(true, std::memory_order_release);
+    scan->found.store(0, std::memory_order_release);
+    lyra::media::FolderFile *files = nullptr;
+    size_t count = 0;
+    const bool succeeded = lyra::media::folder_tree_files(
+        "/sdcard", kind, &files, &count, file_scan_progress,
+        scan, scan->refresh_cache);
+    scan->refresh_cache = false;
+    scan->files = files;
+    scan->count = count;
+    scan->succeeded = succeeded;
+    scan->error = lyra::media::denver_app_file_scan_error();
+    scan->found.store(count, std::memory_order_release);
+    scan->complete.store(true, std::memory_order_release);
+    scan->running.store(false, std::memory_order_release);
+    return succeeded;
+}
+#else
 void file_scan_task(void *argument)
 {
     auto *job = static_cast<FileScanJob *>(argument);
@@ -139,6 +178,7 @@ void ensure_file_scan_poll()
 {
     if (!s_file_scan_timer) s_file_scan_timer = lv_timer_create(file_scan_poll_cb, 150, nullptr);
 }
+#endif
 
 void format_stopwatch(int64_t elapsed_us, char *output, size_t capacity)
 {
@@ -234,6 +274,80 @@ void ensure_countdown_timer()
     if (!s_countdown_timer) s_countdown_timer = lv_timer_create(countdown_timer_cb, 100, nullptr);
 }
 
+#if defined(LYRA_PLATFORM_DENVER)
+constexpr int64_t kCalculatorScale = 10000;
+constexpr int64_t kCalculatorErrorValue = INT64_MIN;
+
+void calculator_format(int64_t value)
+{
+    if (value == kCalculatorErrorValue || value > 999999999LL * kCalculatorScale ||
+        value < -999999999LL * kCalculatorScale) {
+        copy_ui_text(s_calculator.display, sizeof(s_calculator.display),
+                     tr(lyra::i18n::StringId::AppCalculatorError));
+        s_calculator.waiting_for_operand = true;
+        s_calculator.operation = 0;
+        return;
+    }
+    const bool negative = value < 0;
+    const uint64_t magnitude = static_cast<uint64_t>(negative ? -value : value);
+    const uint64_t whole = magnitude / static_cast<uint64_t>(kCalculatorScale);
+    uint32_t fraction = static_cast<uint32_t>(magnitude % static_cast<uint64_t>(kCalculatorScale));
+    if (fraction == 0) {
+        std::snprintf(s_calculator.display, sizeof(s_calculator.display), "%s%llu",
+                      negative ? "-" : "", static_cast<unsigned long long>(whole));
+        return;
+    }
+    char frac_text[8];
+    std::snprintf(frac_text, sizeof(frac_text), "%04u", static_cast<unsigned>(fraction));
+    size_t frac_len = std::strlen(frac_text);
+    while (frac_len > 0 && frac_text[frac_len - 1] == '0') {
+        frac_text[--frac_len] = '\0';
+    }
+    std::snprintf(s_calculator.display, sizeof(s_calculator.display), "%s%llu.%s",
+                  negative ? "-" : "", static_cast<unsigned long long>(whole), frac_text);
+}
+
+int64_t calculator_value()
+{
+    const char *p = s_calculator.display;
+    bool negative = false;
+    if (*p == '-') {
+        negative = true;
+        ++p;
+    }
+    if (*p < '0' || *p > '9') return 0;
+    int64_t whole = 0;
+    while (*p >= '0' && *p <= '9') {
+        whole = whole * 10 + (*p - '0');
+        ++p;
+    }
+    int64_t fraction = 0;
+    int64_t scale = kCalculatorScale / 10;
+    if (*p == '.') {
+        ++p;
+        while (*p >= '0' && *p <= '9') {
+            if (scale > 0) {
+                fraction += (*p - '0') * scale;
+                scale /= 10;
+            }
+            ++p;
+        }
+    }
+    const int64_t result = whole * kCalculatorScale + fraction;
+    return negative ? -result : result;
+}
+
+int64_t apply_calculator_operation(int64_t left, int64_t right, char operation)
+{
+    switch (operation) {
+        case '+': return left + right;
+        case '-': return left - right;
+        case '*': return (left * right) / kCalculatorScale;
+        case '/': return right == 0 ? kCalculatorErrorValue : (left * kCalculatorScale) / right;
+        default: return right;
+    }
+}
+#else
 void calculator_format(double value)
 {
     if (!std::isfinite(value)) {
@@ -263,6 +377,7 @@ double apply_calculator_operation(double left, double right, char operation)
         default: return right;
     }
 }
+#endif
 
 void calculator_key_cb(lv_event_t *event)
 {
@@ -320,8 +435,7 @@ void calculator_key_cb(lv_event_t *event)
 void calendar_shift_cb(lv_event_t *event)
 {
     const int direction = reinterpret_cast<uintptr_t>(lv_event_get_user_data(event)) ? 1 : -1;
-    s_calendar_month_offset = std::clamp(s_calendar_month_offset + direction, -1199, 1199);
-    render(View::Calendar);
+    calendar_shift_month(direction);
 }
 
 int calendar_weekday_monday_first(int year, int month, int day)
@@ -425,6 +539,12 @@ void countdown_action_cb(lv_event_t *event)
 
 } // namespace
 
+void calendar_shift_month(int direction)
+{
+    s_calendar_month_offset = std::clamp(s_calendar_month_offset + direction, -1199, 1199);
+    render(View::Calendar);
+}
+
 void release_app_file_scan(View view)
 {
     if (view != View::Photos && view != View::Ebook) return;
@@ -439,6 +559,25 @@ void release_app_file_scan(View view)
     scan.complete.store(false, std::memory_order_release);
 }
 
+bool app_files_open_adjacent(View view, const char *current_path, int offset)
+{
+    if (view != View::Photos && view != View::Ebook) return false;
+    FileScan &scan = view == View::Photos ? s_photo_scan : s_ebook_scan;
+    if (!scan.files || scan.count <= 1) return false;
+    size_t current = scan.count;
+    for (size_t i = 0; i < scan.count; ++i) {
+        if (std::strcmp(scan.files[i].path, current_path) == 0) {
+            current = i;
+            break;
+        }
+    }
+    if (current >= scan.count) return false;
+    size_t next_idx = (current + scan.count + offset) % scan.count;
+    const lyra::media::FileKind kind = view == View::Photos ? lyra::media::FileKind::Image : lyra::media::FileKind::Text;
+    open_document_file(scan.files[next_idx].path, kind, view);
+    return true;
+}
+
 void stop_apps_runtime_timers(View next_view)
 {
     if (s_file_scan_timer) lv_timer_delete(s_file_scan_timer);
@@ -451,14 +590,34 @@ void stop_apps_runtime_timers(View next_view)
     s_countdown_readout = nullptr;
     s_countdown_status = nullptr;
     s_file_scan_count = nullptr;
+#if defined(LYRA_PLATFORM_DENVER)
     (void)next_view;
+#else
+    if (next_view != View::Photos && next_view != View::FileViewer) {
+        release_app_file_scan(View::Photos);
+    }
+    if (next_view != View::Ebook && next_view != View::FileViewer) {
+        release_app_file_scan(View::Ebook);
+    }
+#endif
 }
+
+
 
 void render_apps()
 {
     make_header(tr(lyra::i18n::StringId::Apps), View::Menu, true);
     lv_obj_t *body = make_scroll_body(72);
     struct AppEntry { lyra::i18n::StringId label; View view; const char *icon; };
+#if defined(LYRA_PLATFORM_DENVER)
+    constexpr AppEntry apps[] = {
+        {lyra::i18n::StringId::Calendar, View::Calendar, LV_SYMBOL_EDIT},
+        {lyra::i18n::StringId::Stopwatch, View::Stopwatch, LV_SYMBOL_PLAY},
+        {lyra::i18n::StringId::Timer, View::Timer, LV_SYMBOL_REFRESH},
+    };
+    constexpr int x[] = {9, 164};
+    constexpr int y[] = {8, 116};
+#else
     constexpr AppEntry apps[] = {
         {lyra::i18n::StringId::Calculator, View::Calculator, "+"},
         {lyra::i18n::StringId::Calendar, View::Calendar, LV_SYMBOL_DIRECTORY},
@@ -469,12 +628,13 @@ void render_apps()
     };
     constexpr int x[] = {9, 164};
     constexpr int y[] = {8, 116, 224};
+#endif
     for (size_t i = 0; i < sizeof(apps) / sizeof(apps[0]); ++i) {
         lv_obj_t *button = make_button(body, x[i % 2], y[i / 2], 147, 102,
             is_cute_theme() ? lv_color_hex(0xF3EDFF) : kSurfaceRaised,
             is_cute_theme() ? 18 : 9, true);
         lv_obj_t *icon = make_label(button, apps[i].icon, kAccent);
-        lv_obj_set_style_text_font(icon, &lv_font_montserrat_28, 0);
+        lv_obj_set_style_text_font(icon, app_large_font(), 0);
         lv_obj_align(icon, LV_ALIGN_TOP_MID, 0, 17);
         lv_obj_t *label = make_label(button, tr(apps[i].label), kTextPrimary);
         make_marquee(label, 132);
@@ -488,13 +648,14 @@ void render_apps()
 
 void render_calculator()
 {
+#if !defined(LYRA_PLATFORM_DENVER)
     make_header(tr(lyra::i18n::StringId::Calculator), View::Apps, true);
     lv_obj_t *body = make_scroll_body(72);
     lv_obj_t *display = make_box(body, 8, 5, 304, 62, kSurfaceRaised, 8, true);
     lv_obj_t *value = make_label(display, s_calculator.display, kTextPrimary);
     lv_obj_set_width(value, 216);
     lv_obj_set_style_text_align(value, LV_TEXT_ALIGN_RIGHT, 0);
-    lv_obj_set_style_text_font(value, &lv_font_montserrat_28, 0);
+    lv_obj_set_style_text_font(value, app_large_font(), 0);
     lv_obj_align(value, LV_ALIGN_RIGHT_MID, -12, 0);
     lv_obj_t *clear = make_button(display, 8, 9, 64, 44, kAccentSurface, 6, true);
     lv_obj_t *clear_label = make_label(clear, tr(lyra::i18n::StringId::Clear), kTextPrimary);
@@ -520,13 +681,14 @@ void render_calculator()
                 operation ? kAccentSurface : kSurface, 7, true);
             lv_obj_t *label = make_label(button, keys[row][column],
                 operation ? kAccent : kTextPrimary);
-            lv_obj_set_style_text_font(label, &lv_font_montserrat_18, 0);
+            lv_obj_set_style_text_font(label, app_key_font(), 0);
             lv_obj_center(label);
             lv_obj_add_event_cb(button, calculator_key_cb, LV_EVENT_CLICKED,
                 reinterpret_cast<void *>(values[row][column]));
             if (s_neon_hud) add_hud_frame(button, false);
         }
     }
+#endif
 }
 
 void render_calendar()
@@ -597,7 +759,7 @@ void render_stopwatch()
     lv_obj_t *body = make_scroll_body(72);
     lv_obj_t *panel = make_box(body, 8, 15, 304, 90, kSurfaceRaised, 10, true);
     s_stopwatch_readout = make_label(panel, "", kTextPrimary);
-    lv_obj_set_style_text_font(s_stopwatch_readout, &lv_font_montserrat_28, 0);
+    lv_obj_set_style_text_font(s_stopwatch_readout, app_large_font(), 0);
     lv_obj_center(s_stopwatch_readout);
     update_stopwatch_readout();
 
@@ -635,7 +797,7 @@ void render_timer()
     lv_obj_t *body = make_scroll_body(72);
     lv_obj_t *panel = make_box(body, 8, 8, 304, 90, kSurfaceRaised, 10, true);
     s_countdown_readout = make_label(panel, "", kTextPrimary);
-    lv_obj_set_style_text_font(s_countdown_readout, &lv_font_montserrat_28, 0);
+    lv_obj_set_style_text_font(s_countdown_readout, app_large_font(), 0);
     lv_obj_center(s_countdown_readout);
     update_countdown_readout();
     s_countdown_status = make_label(body, "", kAccent);
@@ -680,6 +842,7 @@ void render_timer()
     if (s_countdown_running) ensure_countdown_timer();
 }
 
+#if !defined(LYRA_PLATFORM_DENVER)
 void render_app_files()
 {
     const bool photos = s_view == View::Photos;
@@ -694,6 +857,11 @@ void render_app_files()
     lv_obj_center(reload_icon);
     lv_obj_add_event_cb(reload, file_reload_cb, LV_EVENT_CLICKED, nullptr);
     lv_obj_t *list = make_scroll_body(72);
+#if defined(LYRA_PLATFORM_DENVER)
+    if (!scan.complete.load(std::memory_order_acquire)) {
+        start_file_scan(&scan, kind);
+    }
+#else
     if (!scan.complete.load(std::memory_order_acquire)) {
         lv_obj_clear_flag(list, LV_OBJ_FLAG_SCROLLABLE);
         start_file_scan(&scan, kind);
@@ -722,10 +890,17 @@ void render_app_files()
         lv_obj_set_pos(s_file_scan_count, 10, 108);
         return;
     }
+#endif
     s_list_page_count = 0;
     if (!scan.succeeded) {
+#if defined(LYRA_PLATFORM_DENVER)
+        auto error = lyra::i18n::StringId::AppFileScanFailed;
+        if (scan.error == ESP_ERR_NOT_FOUND) error = lyra::i18n::StringId::NoMicroSdCard;
+        if (scan.error == ESP_ERR_NO_MEM) error = lyra::i18n::StringId::FileMemoryError;
+#else
         const lyra::i18n::StringId error = lyra::media::status().mounted ?
             lyra::i18n::StringId::AppFileScanFailed : lyra::i18n::StringId::NoMicroSdCard;
+#endif
         lv_obj_t *message = make_label(list, tr(error), kTextMuted);
         lv_obj_set_pos(message, 12, 18);
         return;
@@ -750,5 +925,6 @@ void render_app_files()
     make_page_controls(list, 6 + static_cast<int>(row) * 58 + 3,
                        scan.count, kAppFilePageSize);
 }
+#endif
 
 } // namespace lyra::gui::internal

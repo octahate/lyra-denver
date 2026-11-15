@@ -1,0 +1,230 @@
+diff --git a/src/draw/sw/lv_draw_sw_transform.c b/src/draw/sw/lv_draw_sw_transform.c
+index 11ebed6..1042e3e 100644
+--- a/src/draw/sw/lv_draw_sw_transform.c
++++ b/src/draw/sw/lv_draw_sw_transform.c
+@@ -69,7 +69,7 @@ static void transform_argb8888_premultiplied(const uint8_t * src, int32_t src_w,
+                                              int32_t x_end, uint8_t * dest_buf, bool aa);
+ #endif
+ 
+-#if LV_DRAW_SW_SUPPORT_RGB565A8
++#if LV_DRAW_SW_SUPPORT_RGB565 || LV_DRAW_SW_SUPPORT_RGB565A8
+ static void transform_rgb565a8(const uint8_t * src, int32_t src_w, int32_t src_h, int32_t src_stride,
+                                int32_t xs_ups, int32_t ys_ups, int32_t xs_step, int32_t ys_step,
+                                int32_t x_end, uint16_t * cbuf, uint8_t * abuf, bool src_has_a8, bool aa);
+@@ -268,7 +268,7 @@ void lv_draw_sw_transform(const lv_area_t * dest_area, const void * src_buf,
+                                                  aa);
+                 break;
+ #endif
+-#if LV_DRAW_SW_SUPPORT_RGB565 && LV_DRAW_SW_SUPPORT_RGB565A8
++#if LV_DRAW_SW_SUPPORT_RGB565
+             case LV_COLOR_FORMAT_RGB565:
+                 transform_rgb565a8(src_buf, src_w, src_h, src_stride, xs_ups, ys_ups, xs_step_256, ys_step_256, dest_w, dest_buf,
+                                    alpha_buf, false, aa);
+@@ -635,7 +635,7 @@ static void transform_argb8888_premultiplied(const uint8_t * src, int32_t src_w,
+ }
+ #endif
+ 
+-#if LV_DRAW_SW_SUPPORT_RGB565A8
++#if LV_DRAW_SW_SUPPORT_RGB565 || LV_DRAW_SW_SUPPORT_RGB565A8
+ 
+ static void transform_rgb565a8(const uint8_t * src, int32_t src_w, int32_t src_h, int32_t src_stride,
+                                int32_t xs_ups, int32_t ys_ups, int32_t xs_step, int32_t ys_step,
+diff --git a/src/libs/tjpgd/tjpgd.c b/src/libs/tjpgd/tjpgd.c
+index 7152adf..6dae9a1 100644
+--- a/src/libs/tjpgd/tjpgd.c
++++ b/src/libs/tjpgd/tjpgd.c
+@@ -173,7 +173,7 @@ static JRESULT create_qt_tbl(   /* 0:OK, !0:Failed */
+         d = *data++;                            /* Get table property */
+         if(d & 0xF0) return JDR_FMT1;           /* Err: not 8-bit resolution */
+         i = d & 3;                              /* Get table ID */
+-        pb = alloc_pool(jd, 64 * sizeof(int32_t)); /* Allocate a memory block for the table */
++        pb = (int32_t *)alloc_pool(jd, 64 * sizeof(int32_t)); /* Allocate a memory block for the table */
+         if(!pb) return JDR_MEM1;                /* Err: not enough memory */
+         jd->qttbl[i] = pb;                      /* Register the table */
+         for(i = 0; i < 64; i++) {               /* Load the table */
+@@ -211,13 +211,13 @@ static JRESULT create_huffman_tbl(  /* 0:OK, !0:Failed */
+         if(d & 0xEE) return JDR_FMT1;       /* Err: invalid class/number */
+         cls = d >> 4;
+         num = d & 0x0F;       /* class = dc(0)/ac(1), table number = 0/1 */
+-        pb = alloc_pool(jd, 16);            /* Allocate a memory block for the bit distribution table */
++        pb = (uint8_t *)alloc_pool(jd, 16); /* Allocate a memory block for the bit distribution table */
+         if(!pb) return JDR_MEM1;            /* Err: not enough memory */
+         jd->huffbits[num][cls] = pb;
+         for(np = i = 0; i < 16; i++) {      /* Load number of patterns for 1 to 16-bit code */
+             np += (pb[i] = *data++);        /* Get sum of code words for each code */
+         }
+-        ph = alloc_pool(jd, np * sizeof(uint16_t)); /* Allocate a memory block for the code word table */
++        ph = (uint16_t *)alloc_pool(jd, np * sizeof(uint16_t)); /* Allocate a memory block for the code word table */
+         if(!ph) return JDR_MEM1;            /* Err: not enough memory */
+         jd->huffcode[num][cls] = ph;
+         hc = 0;
+@@ -229,7 +229,7 @@ static JRESULT create_huffman_tbl(  /* 0:OK, !0:Failed */
+ 
+         if(ndata < np) return JDR_FMT1;     /* Err: wrong data size */
+         ndata -= np;
+-        pd = alloc_pool(jd, np);            /* Allocate a memory block for the decoded data */
++        pd = (uint8_t *)alloc_pool(jd, np); /* Allocate a memory block for the decoded data */
+         if(!pd) return JDR_MEM1;            /* Err: not enough memory */
+         jd->huffdata[num][cls] = pd;
+         for(i = 0; i < np; i++) {           /* Load decoded data corresponds to each code word */
+@@ -244,13 +244,13 @@ static JRESULT create_huffman_tbl(  /* 0:OK, !0:Failed */
+             uint8_t * tbl_dc = 0;
+ 
+             if(cls) {
+-                tbl_ac = alloc_pool(jd, HUFF_LEN * sizeof(uint16_t));   /* LUT for AC elements */
++                tbl_ac = (uint16_t *)alloc_pool(jd, HUFF_LEN * sizeof(uint16_t));   /* LUT for AC elements */
+                 if(!tbl_ac) return JDR_MEM1;        /* Err: not enough memory */
+                 jd->hufflut_ac[num] = tbl_ac;
+                 memset(tbl_ac, 0xFF, HUFF_LEN * sizeof(uint16_t));      /* Default value (0xFFFF: may be long code) */
+             }
+             else {
+-                tbl_dc = alloc_pool(jd, HUFF_LEN * sizeof(uint8_t));    /* LUT for AC elements */
++                tbl_dc = (uint8_t *)alloc_pool(jd, HUFF_LEN * sizeof(uint8_t));    /* LUT for AC elements */
+                 if(!tbl_dc) return JDR_MEM1;        /* Err: not enough memory */
+                 jd->hufflut_dc[num] = tbl_dc;
+                 memset(tbl_dc, 0xFF, HUFF_LEN * sizeof(uint8_t));       /* Default value (0xFF: may be long code) */
+@@ -890,6 +890,30 @@ JRESULT jd_mcu_output(
+         }
+     }
+ 
++#if JD_USE_SCALE
++    if(jd->scale == 3) {
++        pix = (uint8_t *)jd->workbuf;
++        const unsigned blocks_x = mx / 8;
++        const unsigned luma_blocks = blocks_x * (my / 8);
++        for(iy = 0; iy < my / 8; ++iy) {
++            for(ix = 0; ix < blocks_x; ++ix) {
++                yy = jd->mcubuf[64 * (iy * blocks_x + ix)];
++                if(JD_FORMAT == 2) {
++                    *pix++ = (uint8_t)yy;
++                }
++                else {
++                    const unsigned chroma = (iy * 8 / (my / 8)) * 8 + ix * 8 / blocks_x;
++                    cb = jd->mcubuf[64 * luma_blocks + chroma] - 128;
++                    cr = jd->mcubuf[64 * (luma_blocks + 1) + chroma] - 128;
++                    *pix++ = BYTECLIP(yy + ((int)(1.772 * CVACC) * cb) / CVACC);
++                    *pix++ = BYTECLIP(yy - ((int)(0.344 * CVACC) * cb + (int)(0.714 * CVACC) * cr) / CVACC);
++                    *pix++ = BYTECLIP(yy + ((int)(1.402 * CVACC) * cr) / CVACC);
++                }
++            }
++        }
++    }
++#endif
++
+     /* Squeeze up pixel table if a part of MCU is to be truncated */
+     mx >>= jd->scale;
+     if(rx < mx) {   /* Is the MCU spans right edge? */
+@@ -925,7 +949,7 @@ JRESULT jd_mcu_output(
+ 
+     /* Output the rectangular */
+     if(outfunc) return  outfunc(jd, jd->workbuf, &rect) ? JDR_OK : JDR_INTR;
+-    return 0;
++    return JDR_OK;
+ }
+ 
+ 
+@@ -961,7 +985,7 @@ JRESULT jd_prepare(
+     jd->infunc = infunc;    /* Stream input function */
+     jd->device = dev;       /* I/O device identifier */
+ 
+-    jd->inbuf = seg = alloc_pool(jd, JD_SZBUF);     /* Allocate stream input buffer */
++    jd->inbuf = seg = (uint8_t *)alloc_pool(jd, JD_SZBUF);     /* Allocate stream input buffer */
+     if(!seg) return JDR_MEM1;
+ 
+     ofs = marker = 0;       /* Find SOI marker */
+@@ -972,11 +996,17 @@ JRESULT jd_prepare(
+     } while(marker != 0xFFD8);
+ 
+     for(;;) {               /* Parse JPEG segments */
+-        /* Get a JPEG marker */
+-        if(jd->infunc(jd, seg, 4) != 4) return JDR_INP;
+-        marker = LDB_WORD(seg);     /* Marker */
++        /* Get a JPEG marker (skip any 0xFF fill bytes) */
++        if(jd->infunc(jd, seg, 2) != 2) return JDR_INP;
++        if(seg[0] != 0xFF) return JDR_FMT1;
++        while(seg[1] == 0xFF) {
++            if(jd->infunc(jd, seg + 1, 1) != 1) return JDR_INP;
++            ofs++;
++        }
++        marker = 0xFF00 | seg[1];
++        if(jd->infunc(jd, seg + 2, 2) != 2) return JDR_INP;
+         len = LDB_WORD(seg + 2);    /* Length field */
+-        if(len <= 2 || (marker >> 8) != 0xFF) return JDR_FMT1;
++        if(len <= 2) return JDR_FMT1;
+         len -= 2;           /* Segment content size */
+         ofs += 4 + len;     /* Number of bytes loaded */
+ 
+@@ -1041,9 +1071,8 @@ JRESULT jd_prepare(
+                 /* Check if all tables corresponding to each components have been loaded */
+                 for(i = 0; i < jd->ncomp; i++) {
+                     b = seg[2 + 2 * i]; /* Get huffman table ID */
+-                    if(b != 0x00 && b != 0x11) return JDR_FMT3;     /* Err: Different table number for DC/AC element */
+-                    n = i ? 1 : 0;                          /* Component class */
+-                    if(!jd->huffbits[n][0] || !jd->huffbits[n][1]) {    /* Check huffman table for this component */
++                    if((b & 0xEE) != 0) return JDR_FMT3;            /* Err: Invalid table number for DC/AC element */
++                    if(!jd->huffbits[b >> 4][0] || !jd->huffbits[b & 1][1]) {   /* Check huffman table for this component */
+                         return JDR_FMT1;                    /* Err: Not loaded */
+                     }
+                     if(!jd->qttbl[jd->qtid[i]]) {           /* Check dequantizer table for this component */
+@@ -1059,14 +1088,11 @@ JRESULT jd_prepare(
+                 jd->workbuf = alloc_pool(jd,
+                                          len);          /* and it may occupy a part of following MCU working buffer for RGB output */
+                 if(!jd->workbuf) return JDR_MEM1;           /* Err: not enough memory */
+-                jd->mcubuf = alloc_pool(jd, (n + 2) * 64 * sizeof(jd_yuv_t));   /* Allocate MCU working buffer */
++                jd->mcubuf = (jd_yuv_t *)alloc_pool(jd, (n + 2) * 64 * sizeof(jd_yuv_t));   /* Allocate MCU working buffer */
+                 if(!jd->mcubuf) return JDR_MEM1;            /* Err: not enough memory */
+ 
+-                /* Align stream read offset to JD_SZBUF */
+-                if(ofs %= JD_SZBUF) {
+-                    jd->dctr = jd->infunc(jd, seg + ofs, (size_t)(JD_SZBUF - ofs));
+-                }
+-                jd->dptr = seg + ofs - (JD_FASTDECODE ? 0 : 1);
++                jd->dctr = 0;
++                jd->dptr = seg;
+ 
+                 return JDR_OK;      /* Initialization succeeded. Ready to decompress the JPEG image. */
+ 
+diff --git a/src/libs/tjpgd/tjpgdcnf.h b/src/libs/tjpgd/tjpgdcnf.h
+index dc27d6a..79b5c05 100644
+--- a/src/libs/tjpgd/tjpgdcnf.h
++++ b/src/libs/tjpgd/tjpgdcnf.h
+@@ -2,29 +2,39 @@
+ /* TJpgDec System Configurations R0.03          */
+ /*----------------------------------------------*/
+ 
++#ifndef JD_SZBUF
+ #define JD_SZBUF        512
++#endif
+ /* Specifies size of stream input buffer */
+ 
++#ifndef JD_FORMAT
+ #define JD_FORMAT       0
++#endif
+ /* Specifies output pixel format.
+ /  0: RGB888 (24-bit/pix)
+ /  1: RGB565 (16-bit/pix)
+ /  2: Grayscale (8-bit/pix)
+ */
+ 
++#ifndef JD_USE_SCALE
+ #define JD_USE_SCALE    0
++#endif
+ /* Switches output descaling feature.
+ /  0: Disable
+ /  1: Enable
+ */
+ 
++#ifndef JD_TBLCLIP
+ #define JD_TBLCLIP      1
++#endif
+ /* Use table conversion for saturation arithmetic. A bit faster, but increases 1 KB of code size.
+ /  0: Disable
+ /  1: Enable
+ */
+ 
++#ifndef JD_FASTDECODE
+ #define JD_FASTDECODE   1
++#endif
+ /* Optimization level
+ /  0: Basic optimization. Suitable for 8/16-bit MCUs.
+ /  1: + 32-bit barrel shifter. Suitable for 32-bit MCUs.

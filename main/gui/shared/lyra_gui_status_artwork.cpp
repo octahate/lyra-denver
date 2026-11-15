@@ -4,11 +4,49 @@
  */
 
 #include "../lyra_gui_internal.h"
+#if defined(LYRA_PLATFORM_DENVER)
+#include "denver_artwork.h"
+#include "denver_board.h"
+#endif
 
 namespace lyra::gui::internal {
 
+#if defined(LYRA_PLATFORM_DENVER)
+static lv_obj_t *s_denver_battery_label;
+
+static void update_denver_battery_label()
+{
+    if (!s_denver_battery_label) return;
+    constexpr const char *levels[] = {
+        LV_SYMBOL_BATTERY_EMPTY, LV_SYMBOL_BATTERY_1, LV_SYMBOL_BATTERY_2,
+        LV_SYMBOL_BATTERY_3, LV_SYMBOL_BATTERY_FULL, LV_SYMBOL_BATTERY_FULL,
+        LV_SYMBOL_BATTERY_FULL,
+    };
+    const uint8_t level = denver_battery_level();
+    set_label_text_if_changed(s_denver_battery_label,
+                              level < sizeof(levels) / sizeof(levels[0]) ? levels[level] : "--");
+}
+#endif
+
+void format_clock_time(const lyra::clock::DateTime &value, char *output, size_t capacity)
+{
+    if (!output || capacity == 0) return;
+    if (s_use_24_hour) {
+        std::snprintf(output, capacity, "%02d:%02d", value.hour, value.minute);
+        return;
+    }
+    const bool pm = value.hour >= 12;
+    int hour = value.hour % 12;
+    if (hour == 0) hour = 12;
+    std::snprintf(output, capacity, "%d:%02d %s", hour, value.minute,
+                  tr(pm ? lyra::i18n::StringId::Pm : lyra::i18n::StringId::Am));
+}
+
 void update_status_time_label()
 {
+#if defined(LYRA_PLATFORM_DENVER)
+    update_denver_battery_label();
+#endif
     if (!s_status_time_label) return;
     const lyra::clock::DateTime current = lyra::clock::now();
     char value[16];
@@ -57,20 +95,28 @@ void make_artwork_placeholder(lv_obj_t *art, int width, int height)
     if (is_standard_theme()) {
         // A centered record gives the neutral theme a familiar album-cover cue.
         const int disc = std::max(12, size * 68 / 100);
-        const int x = center_x - disc / 2;
+#if defined(LYRA_PLATFORM_DENVER)
+        const int disc_w = (disc * 8 + 4) / 9;
+#else
+        const int disc_w = disc;
+#endif
+        const int x = center_x - disc_w / 2;
         const int y = center_y - disc / 2;
-        make_placeholder_shape(art, x, y, disc, disc, kSurfaceRaised,
+        make_placeholder_shape(art, x, y, disc_w, disc, kSurfaceRaised,
                                LV_RADIUS_CIRCLE, kAccent, scale * 2);
         const int ring = disc * 68 / 100;
-        make_placeholder_shape(art, center_x - ring / 2, center_y - ring / 2,
-                               ring, ring, background, LV_RADIUS_CIRCLE,
+        const int ring_w = (ring * disc_w + disc / 2) / disc;
+        make_placeholder_shape(art, center_x - ring_w / 2, center_y - ring / 2,
+                               ring_w, ring, background, LV_RADIUS_CIRCLE,
                                kTextMuted, scale);
         const int label = std::max(6, disc * 30 / 100);
-        make_placeholder_shape(art, center_x - label / 2, center_y - label / 2,
-                               label, label, kAccent, LV_RADIUS_CIRCLE);
+        const int label_w = (label * disc_w + disc / 2) / disc;
+        make_placeholder_shape(art, center_x - label_w / 2, center_y - label / 2,
+                               label_w, label, kAccent, LV_RADIUS_CIRCLE);
         const int hole = std::max(2, scale * 2);
-        make_placeholder_shape(art, center_x - hole / 2, center_y - hole / 2,
-                               hole, hole, kTextPrimary, LV_RADIUS_CIRCLE);
+        const int hole_w = std::max(2, (hole * disc_w + disc / 2) / disc);
+        make_placeholder_shape(art, center_x - hole_w / 2, center_y - hole / 2,
+                               hole_w, hole, kTextPrimary, LV_RADIUS_CIRCLE);
         return;
     }
 
@@ -187,9 +233,19 @@ void make_status_bar()
     s_status_time_label = make_label(bar, "", s_neon_hud ? kTextSecondary : kTextPrimary);
     lv_obj_align(s_status_time_label, LV_ALIGN_CENTER, 0, 0);
     update_status_time_label();
+#if defined(LYRA_PLATFORM_DENVER)
+    lv_obj_t *battery = make_label(bar, "", kTextSecondary);
+    s_denver_battery_label = battery;
+    lv_obj_add_event_cb(battery, [](lv_event_t *event) {
+        if (lv_event_get_target_obj(event) == s_denver_battery_label)
+            s_denver_battery_label = nullptr;
+    }, LV_EVENT_DELETE, nullptr);
+    update_denver_battery_label();
+#else
     // Battery ADC calibration is not yet available on the reference board, so
     // this status-bar value is a UI placeholder rather than a voltage reading.
     lv_obj_t *battery = make_label(bar, "100%  " LV_SYMBOL_BATTERY_FULL, kTextSecondary);
+#endif
     lv_obj_align(battery, LV_ALIGN_RIGHT_MID, -9, 0);
     if (is_aura_theme()) {
         lv_obj_set_style_text_color(s_status_volume_label, kTextOnAccent, 0);
@@ -277,11 +333,26 @@ void dismiss_overlay_cb(lv_event_t *event)
     if (overlay) lv_obj_delete(overlay);
 }
 
+namespace {
+lv_obj_t *notice_overlay;
+}
+
+bool close_notice()
+{
+    if (!notice_overlay) return false;
+    lv_obj_delete(notice_overlay);
+    return true;
+}
+
 void show_notice(const char *title_text, const char *message_text)
 {
     if (!s_screen) return;
+    close_notice();
     lv_obj_t *overlay = make_box(s_screen, 0, 0, kScreenWidth, kScreenHeight,
                                  kOverlay);
+    notice_overlay = overlay;
+    lv_obj_add_event_cb(overlay, [](lv_event_t *) { notice_overlay = nullptr; },
+                        LV_EVENT_DELETE, nullptr);
     lv_obj_set_style_bg_opa(overlay, LV_OPA_90, 0);
     lv_obj_add_flag(overlay, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_move_foreground(overlay);
@@ -341,6 +412,9 @@ void release_boot_image()
 
 bool load_brand_logo()
 {
+#if defined(LYRA_PLATFORM_DENVER)
+    return false;
+#else
     static bool cached_dark_mode = true;
     const bool dark = uses_dark_palette();
     if (s_brand_logo_pixels && cached_dark_mode == dark) return true;
@@ -377,6 +451,7 @@ bool load_brand_logo()
     s_brand_logo_descriptor.data_size = logo_bytes;
     s_brand_logo_descriptor.data = s_brand_logo_pixels;
     return true;
+#endif
 }
 
 bool load_player_art(const lyra::media::Track &track)
@@ -419,6 +494,15 @@ void make_artwork_contents(lv_obj_t *art, int width, int height,
                            bool preserve_aspect)
 {
     if (!art) return;
+#if defined(LYRA_PLATFORM_DENVER)
+    lv_obj_t *placeholder = make_box(art, 0, 0, width, height, kArtworkSurface, radius);
+    if (placeholder) {
+        lv_obj_clear_flag(placeholder, LV_OBJ_FLAG_CLICKABLE);
+        make_artwork_placeholder(placeholder, width, height);
+    }
+    (void)preserve_aspect;
+    denver_player_artwork(art, track, std::min(denver_scale_x(width), denver_scale_y(height)), placeholder);
+#else
     make_artwork_placeholder(art, width, height);
     lv_obj_t *image = lv_image_create(art);
     lv_obj_set_pos(image, 0, 0);
@@ -430,6 +514,7 @@ void make_artwork_contents(lv_obj_t *art, int width, int height,
     } else {
         lyra::media::request_artwork(track, lyra::media::ArtworkSize::Player);
     }
+#endif
 }
 
 lv_obj_t *make_artwork(lv_obj_t *parent, int x, int y, int width, int height,

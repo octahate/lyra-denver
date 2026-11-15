@@ -198,9 +198,33 @@ void reset_shuffle_queue()
     s_shuffle_cursor = 0;
 }
 
+size_t *allocate_queue_indices(size_t capacity)
+{
+    const size_t bytes = capacity * sizeof(size_t);
+#if defined(LYRA_PLATFORM_DENVER)
+    // Leave the stock heap available for the decoder and its DMA buffers.
+    return static_cast<size_t *>(lv_malloc(bytes));
+#else
+    auto *indices = static_cast<size_t *>(heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (!indices) {
+        indices = static_cast<size_t *>(heap_caps_malloc(bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    }
+    return indices;
+#endif
+}
+
+void free_queue_indices(size_t *indices)
+{
+#if defined(LYRA_PLATFORM_DENVER)
+    lv_free(indices);
+#else
+    heap_caps_free(indices);
+#endif
+}
+
 void clear_saved_queue()
 {
-    heap_caps_free(s_saved_queue);
+    free_queue_indices(s_saved_queue);
     s_saved_queue = nullptr;
     s_saved_queue_count = 0;
 }
@@ -217,16 +241,14 @@ bool restore_saved_queue_if_pending()
 {
     if (s_has_active_queue) return true;
     if (!s_saved_queue_pending) return false;
+#if defined(LYRA_PLATFORM_DENVER)
+    if (lyra::media::status().scanning) return false;
+#endif
     // A failed load is still final for this boot: a new selection should not
     // keep retrying a corrupt or stale snapshot.
     s_saved_queue_pending = false;
     clear_saved_queue();
-    auto *queue = static_cast<size_t *>(heap_caps_malloc(
-        lyra::media::kMaxTracks * sizeof(size_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    if (!queue) {
-        queue = static_cast<size_t *>(heap_caps_malloc(
-            lyra::media::kMaxTracks * sizeof(size_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
-    }
+    auto *queue = allocate_queue_indices();
     if (!queue) {
         ESP_LOGW(kTag, "cannot allocate saved queue");
         return false;
@@ -236,7 +258,7 @@ bool restore_saved_queue_if_pending()
     const size_t count = lyra::media::load_queue_snapshot(
         queue, lyra::media::kMaxTracks, &current, &playback_position_ms);
     if (count == 0) {
-        heap_caps_free(queue);
+        free_queue_indices(queue);
         return false;
     }
     s_saved_queue = queue;
@@ -445,23 +467,12 @@ bool current_queue_position(size_t *queue_position)
 
 namespace {
 
-size_t *allocate_session_queue()
-{
-    auto *queue = static_cast<size_t *>(heap_caps_malloc(
-        lyra::media::kMaxTracks * sizeof(size_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    if (!queue) {
-        queue = static_cast<size_t *>(heap_caps_malloc(
-            lyra::media::kMaxTracks * sizeof(size_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
-    }
-    return queue;
-}
-
 bool make_queue_editable()
 {
     if (s_playback_scope == PlaybackScope::SavedQueue) {
         if (s_saved_queue) return true;
         if (s_saved_queue_count != 0) return false;
-        s_saved_queue = allocate_session_queue();
+        s_saved_queue = allocate_queue_indices();
         return s_saved_queue != nullptr;
     }
 
@@ -469,11 +480,11 @@ bool make_queue_editable()
     if (count > lyra::media::kMaxTracks) return false;
     size_t current = 0;
     const bool have_current = count > 0 && current_queue_position(&current);
-    size_t *queue = allocate_session_queue();
+    size_t *queue = allocate_queue_indices();
     if (!queue) return false;
     for (size_t i = 0; i < count; ++i) {
         if (!queue_track_at(i, &queue[i])) {
-            heap_caps_free(queue);
+            free_queue_indices(queue);
             return false;
         }
     }
@@ -514,8 +525,7 @@ bool play_file_queue(const size_t *indices, size_t count, size_t position)
     lyra::media::Track selected{};
     if (!lyra::media::track_at(indices[position], &selected)) return false;
     // Queue editing expects enough space to append up to the product ceiling.
-    auto *queue = static_cast<size_t *>(heap_caps_malloc(
-        lyra::media::kMaxTracks * sizeof(size_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    auto *queue = allocate_queue_indices();
     if (!queue) return false;
     std::memcpy(queue, indices, count * sizeof(size_t));
     discard_pending_saved_queue();
@@ -634,6 +644,61 @@ void clear_active_queue()
     }
 }
 
+esp_err_t save_active_queue_snapshot(const lyra::audio::Status &audio_status)
+{
+    if (!s_has_active_queue) return ESP_OK;
+    const size_t count = playback_queue_count();
+    size_t current = 0;
+    if (count == 0 || !current_queue_position(&current)) return ESP_ERR_INVALID_STATE;
+    const int64_t snapshot_started_us = esp_timer_get_time();
+    ESP_LOGI(kTag, "saving shutdown queue snapshot: tracks=%u",
+             static_cast<unsigned>(count));
+
+    uint32_t playback_position_ms = s_saved_playback_position_pending ?
+                                    s_saved_playback_position_ms : 0;
+    if (!s_saved_playback_position_pending && audio_status.playing && !audio_status.eof &&
+        audio_status.last_error == ESP_OK) {
+        auto *current_track = static_cast<lyra::media::Track *>(heap_caps_malloc(
+            sizeof(lyra::media::Track), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (!current_track) {
+            current_track = static_cast<lyra::media::Track *>(heap_caps_malloc(
+                sizeof(lyra::media::Track), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+        }
+        if (current_track && lyra::media::track_at(s_current_track, current_track) &&
+            std::strcmp(audio_status.path, current_track->path) == 0) {
+            playback_position_ms = audio_status.position_ms;
+            if (audio_status.duration_ms > 0 && playback_position_ms > audio_status.duration_ms) {
+                playback_position_ms = audio_status.duration_ms;
+            }
+        }
+        heap_caps_free(current_track);
+    }
+
+    auto *tracks = allocate_queue_indices(count);
+    if (!tracks) {
+        ESP_LOGW(kTag, "could not allocate queue snapshot");
+        return ESP_ERR_NO_MEM;
+    }
+    bool complete = true;
+    for (size_t position = 0; position < count; ++position) {
+        if (!queue_track_at(position, &tracks[position])) {
+            complete = false;
+            break;
+        }
+    }
+    const esp_err_t result = complete ?
+        lyra::media::save_queue_snapshot(tracks, count, current, playback_position_ms) : ESP_FAIL;
+    free_queue_indices(tracks);
+    ESP_LOGI(kTag, "shutdown queue snapshot finished: tracks=%u elapsed=%u ms result=%s",
+             static_cast<unsigned>(count),
+             static_cast<unsigned>((esp_timer_get_time() - snapshot_started_us) / 1000),
+             esp_err_to_name(result));
+    if (result != ESP_OK) {
+        ESP_LOGW(kTag, "could not save queue snapshot: %s", esp_err_to_name(result));
+    }
+    return result;
+}
+
 void apply_replay_gain_to_current_track()
 {
     lyra::media::Track track{};
@@ -745,7 +810,11 @@ bool move_in_playback_queue(int direction, bool automatic)
     }
     s_audio_eof_seen = false;
     if (!automatic || s_view == View::Player) {
-        render(View::Player);
+        if (s_view == View::Player) {
+            update_player_track();
+        } else {
+            render(View::Player);
+        }
     } else if (s_view == View::Menu && s_listening_hub && !is_zeno_theme()) {
         render(View::Menu);
     }
@@ -867,7 +936,7 @@ void sync_audio_handoff(const lyra::audio::Status &audio_status)
                  esp_err_to_name(stats_result));
     }
     if (s_view == View::Player) {
-        render(View::Player);
+        update_player_track();
     } else if (s_view == View::Menu && s_listening_hub && !is_zeno_theme()) {
         render(View::Menu);
     }
@@ -895,9 +964,27 @@ void request_manual_queue_move(int direction)
     if (!begin_manual_crossfade(direction)) move_in_playback_queue(direction, false);
 }
 
+namespace {
+lv_obj_t *s_virtual_play_icon;
+}
+
+void update_virtual_transport()
+{
+    if (!s_virtual_play_icon || !lv_obj_is_valid(s_virtual_play_icon)) return;
+    const auto audio = lyra::audio::status();
+    set_label_text_if_changed(s_virtual_play_icon, audio.playing && !audio.paused ? LV_SYMBOL_PAUSE : LV_SYMBOL_PLAY);
+}
+
 void nav_play_cb(lv_event_t *)
 {
+#if defined(LYRA_PLATFORM_DENVER)
+    {
+        if (!s_has_active_queue && s_saved_queue_pending) restore_saved_queue_if_pending();
+        if (!lyra::audio::status().playing && s_saved_playback_position_pending)
+            resume_saved_track_if_pending();
+#else
     if (s_view == View::Player) {
+#endif
         if (s_crossfade_transition_direction != 0 || s_crossfade_pause_pending) return;
         const lyra::audio::Status audio_status = lyra::audio::status();
         if (audio_status.playing && !audio_status.paused) {
@@ -913,9 +1000,17 @@ void nav_play_cb(lv_event_t *)
         } else if (restart_current_track()) {
             begin_crossfade_fade_in();
         }
-    } else {
+    }
+#if !defined(LYRA_PLATFORM_DENVER)
+    else {
         show_now_playing();
     }
+#endif
+    update_virtual_transport();
+#if !defined(LYRA_PLATFORM_DENVER)
+    update_zeno_transport();
+    update_aura_transport();
+#endif
 }
 
 void nav_previous_cb(lv_event_t *event)
@@ -946,9 +1041,22 @@ void make_virtual_nav()
     lv_obj_t *dock = make_box(s_screen, 0, kScreenHeight - kNavHeight,
                               kScreenWidth, kNavHeight, kNavSurface);
     make_box(dock, 0, 0, kScreenWidth, 1, kAccentDark);
+#if defined(LYRA_PLATFORM_DENVER)
+    // Physical back button handles Back on Denver. Keep 4 transport controls.
+    const char *icons[] = {LV_SYMBOL_BARS, LV_SYMBOL_PREV, LV_SYMBOL_PLAY, LV_SYMBOL_NEXT};
+    constexpr int count = 4;
+    constexpr int btn_w = 72;
+    constexpr int step = 78;
+    constexpr int offset_x = 7;
+#else
     const char *icons[] = {LV_SYMBOL_BARS, LV_SYMBOL_PREV, LV_SYMBOL_PLAY, LV_SYMBOL_NEXT, LV_SYMBOL_LEFT};
-    for (int i = 0; i < 5; ++i) {
-        lv_obj_t *button = make_button(dock, 5 + i * 63, 4, 58, 36, kSurface, 6);
+    constexpr int count = 5;
+    constexpr int btn_w = 58;
+    constexpr int step = 63;
+    constexpr int offset_x = 5;
+#endif
+    for (int i = 0; i < count; ++i) {
+        lv_obj_t *button = make_button(dock, offset_x + i * step, 4, btn_w, 36, kSurface, 6);
         if (s_neon_hud && i == 2) {
             lv_obj_set_style_bg_color(button, kAccentSurface, 0);
             add_hud_frame(button, true);
@@ -969,6 +1077,10 @@ void make_virtual_nav()
             lv_obj_add_event_cb(button, nav_previous_cb, LV_EVENT_RELEASED, nullptr);
             lv_obj_add_event_cb(button, nav_previous_cb, LV_EVENT_PRESS_LOST, nullptr);
         } else if (i == 2) {
+            s_virtual_play_icon = icon;
+            lv_obj_add_event_cb(icon, [](lv_event_t *) { s_virtual_play_icon = nullptr; },
+                                LV_EVENT_DELETE, nullptr);
+            update_virtual_transport();
             lv_obj_add_event_cb(button, nav_play_cb, LV_EVENT_CLICKED, nullptr);
         } else if (i == 3) {
             lv_obj_add_event_cb(button, nav_next_cb, LV_EVENT_PRESSED, nullptr);

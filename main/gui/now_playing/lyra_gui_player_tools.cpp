@@ -9,6 +9,9 @@
 #include <unistd.h>
 
 namespace lyra::gui::internal {
+#if defined(LYRA_PLATFORM_DENVER)
+extern bool s_denver_cover_enabled;
+#endif
 namespace {
 
 constexpr size_t kPlayerBookmarkCount = 5;
@@ -45,10 +48,17 @@ bool bookmark_slot_is_saved(const PlayerBookmarks &bookmarks, size_t index)
 }
 
 enum class MoreAction : uintptr_t {
+#if !defined(LYRA_PLATFORM_DENVER)
     Equalizer,
+#endif
     Information,
     AddToPlaylist,
+#if defined(LYRA_PLATFORM_DENVER)
+    SleepTimer,
+    AlbumArt,
+#else
     PlaybackSpeed,
+#endif
     ABPlayMode,
     Bookmarks,
 };
@@ -164,6 +174,70 @@ void reset_ab_points()
     update_ab_button_style();
 }
 
+#if defined(LYRA_PLATFORM_DENVER)
+struct DenverBookmarkSlot {
+    char path[lyra::audio::kMaxPath];
+    uint8_t count;
+    uint8_t occupied_mask;
+    uint32_t positions_ms[kPlayerBookmarkCount];
+};
+DenverBookmarkSlot s_denver_bookmarks[4]{};
+size_t s_denver_bookmark_next = 0;
+
+bool load_player_bookmarks(const char *track_path, PlayerBookmarks *bookmarks)
+{
+    if (!track_path || !track_path[0] || !bookmarks ||
+        std::strlen(track_path) >= sizeof(bookmarks->path)) return false;
+    *bookmarks = {};
+    std::strncpy(bookmarks->path, track_path, sizeof(bookmarks->path) - 1);
+    for (const auto &slot : s_denver_bookmarks) {
+        if (slot.count && std::strcmp(slot.path, track_path) == 0) {
+            bookmarks->count = slot.count;
+            bookmarks->occupied_mask = slot.occupied_mask;
+            std::memcpy(bookmarks->positions_ms, slot.positions_ms,
+                        sizeof(bookmarks->positions_ms));
+            return true;
+        }
+    }
+    return true;
+}
+
+bool save_player_bookmarks(const PlayerBookmarks &bookmarks)
+{
+    if (!bookmarks.path[0] || bookmarks.count > kPlayerBookmarkCount) return false;
+    DenverBookmarkSlot *target = nullptr;
+    for (auto &slot : s_denver_bookmarks) {
+        if (slot.count && std::strcmp(slot.path, bookmarks.path) == 0) {
+            target = &slot;
+            break;
+        }
+    }
+    if (!target) {
+        if (bookmarks.count == 0) return true;
+        for (auto &slot : s_denver_bookmarks) {
+            if (!slot.count) {
+                target = &slot;
+                break;
+            }
+        }
+        if (!target) {
+            target = &s_denver_bookmarks[s_denver_bookmark_next];
+            s_denver_bookmark_next = (s_denver_bookmark_next + 1) %
+                (sizeof(s_denver_bookmarks) / sizeof(s_denver_bookmarks[0]));
+        }
+    }
+    if (bookmarks.count == 0) {
+        *target = {};
+        return true;
+    }
+    std::strcpy(target->path, bookmarks.path);
+    target->count = bookmarks.count;
+    target->occupied_mask = bookmarks.occupied_mask;
+    std::memcpy(target->positions_ms, bookmarks.positions_ms,
+                sizeof(target->positions_ms));
+    return true;
+}
+#else
 uint64_t playback_bookmark_hash(const char *track_path)
 {
     uint64_t hash = 14695981039346656037ULL;
@@ -284,6 +358,7 @@ bool save_player_bookmarks(const PlayerBookmarks &bookmarks)
     if (!ok) lyra::sd::remove(temp, lyra::sd::Client::Filesystem);
     return ok;
 }
+#endif
 
 void show_player_bookmarks_overlay();
 
@@ -291,8 +366,13 @@ void set_speed_value_label(uint16_t speed_permille)
 {
     if (!s_speed_value_label) return;
     char value[56];
+#if defined(LYRA_PLATFORM_DENVER)
+    const unsigned hundredths = (speed_permille + 5u) / 10u;
+    std::snprintf(value, sizeof(value), "%u.%02ux", hundredths / 100u, hundredths % 100u);
+#else
     format_float(lyra::i18n::StringId::PlaybackSpeedValue,
                  speed_permille / 1000.0, value, sizeof(value));
+#endif
     set_label_text_if_changed(s_speed_value_label, value);
 }
 
@@ -505,9 +585,11 @@ void player_more_action_cb(lv_event_t *event)
         reinterpret_cast<uintptr_t>(lv_event_get_user_data(event)));
     close_more_overlay();
     switch (action) {
+#if !defined(LYRA_PLATFORM_DENVER)
         case MoreAction::Equalizer:
             navigate_to(View::Equalizer);
             break;
+#endif
         case MoreAction::Information:
             s_track_info_tab = TrackInfoTab::Song;
             navigate_to(View::TrackInfo);
@@ -515,9 +597,20 @@ void player_more_action_cb(lv_event_t *event)
         case MoreAction::AddToPlaylist:
             show_player_playlist_picker_cb(nullptr);
             break;
+#if defined(LYRA_PLATFORM_DENVER)
+        case MoreAction::SleepTimer:
+            navigate_to(View::SleepTimerOptions);
+            break;
+        case MoreAction::AlbumArt:
+            s_denver_cover_enabled = !s_denver_cover_enabled;
+            if (s_denver_cover_enabled) s_spectrum_enabled = false;
+            render(View::Player);
+            break;
+#else
         case MoreAction::PlaybackSpeed:
             show_player_speed_overlay();
             break;
+#endif
         case MoreAction::ABPlayMode: {
             const lyra::audio::Status audio_status = lyra::audio::status();
             if (!audio_status.path[0] || audio_status.duration_ms == 0 ||
@@ -543,7 +636,7 @@ void player_more_action_cb(lv_event_t *event)
 void show_player_more_overlay()
 {
     lv_obj_t *dialog = nullptr;
-    if (!make_player_overlay(&s_more_overlay, 340, &dialog)) return;
+    if (!make_player_overlay(&s_more_overlay, 352, &dialog)) return;
     lv_obj_t *title = make_label(dialog, tr(lyra::i18n::StringId::More), kTextPrimary);
     lv_obj_align(title, LV_ALIGN_TOP_LEFT, 12, 12);
     lv_obj_t *close = make_button(dialog, 246, 7, 34, 34, kSurface, 17);
@@ -553,17 +646,29 @@ void show_player_more_overlay()
                         LV_EVENT_CLICKED, nullptr);
 
     const lyra::i18n::StringId labels[] = {
+#if !defined(LYRA_PLATFORM_DENVER)
         lyra::i18n::StringId::Equalizer,
+#endif
         lyra::i18n::StringId::Information,
         lyra::i18n::StringId::AddToPlaylistTitle,
+#if defined(LYRA_PLATFORM_DENVER)
+        lyra::i18n::StringId::SleepTimer,
+        lyra::i18n::StringId::NowPlaying,
+#else
         lyra::i18n::StringId::PlaybackSpeed,
+#endif
         lyra::i18n::StringId::ABPlayMode,
         lyra::i18n::StringId::PlayerBookmarks,
     };
     for (size_t i = 0; i < sizeof(labels) / sizeof(labels[0]); ++i) {
         lv_obj_t *choice = make_button(dialog, 10, 50 + static_cast<int>(i) * 45,
                                        268, 41, kSurface, 5, true);
-        lv_obj_t *label = make_label(choice, tr(labels[i]), kTextPrimary);
+        const char *text = tr(labels[i]);
+#if defined(LYRA_PLATFORM_DENVER)
+        if (i == static_cast<size_t>(MoreAction::AlbumArt))
+            text = s_denver_cover_enabled ? "Album Art: On" : "Album Art: Off";
+#endif
+        lv_obj_t *label = make_label(choice, text, kTextPrimary);
         lv_obj_align(label, LV_ALIGN_LEFT_MID, 12, 0);
         lv_obj_t *arrow = make_label(choice, LV_SYMBOL_RIGHT, kAccent);
         lv_obj_align(arrow, LV_ALIGN_RIGHT_MID, -12, 0);
@@ -571,6 +676,7 @@ void show_player_more_overlay()
             reinterpret_cast<void *>(static_cast<uintptr_t>(i)));
     }
 }
+
 
 void player_ab_button_cb(lv_event_t *event)
 {
@@ -625,6 +731,34 @@ void player_more_button_cb(lv_event_t *)
 
 } // namespace
 
+#if defined(LYRA_PLATFORM_DENVER)
+void render_denver_sleep_timer_options()
+{
+    using lyra::i18n::StringId;
+    make_header(tr(StringId::SleepTimer), View::Player, true);
+    lv_obj_t *body = make_scroll_body(72);
+    constexpr uint16_t minutes[] = {0, 15, 30, 45, 60};
+    constexpr StringId labels[] = {StringId::Off, StringId::FifteenMinutes,
+        StringId::ThirtyMinutes, StringId::FortyFiveMinutes, StringId::SixtyMinutes};
+    for (unsigned i = 0; i < sizeof(minutes) / sizeof(minutes[0]); ++i) {
+        const bool selected = s_sleep_timer_minutes == minutes[i];
+        auto *row = make_button(body, 7, i * 58, 306, 54,
+                                selected ? kAccentSurface : kSurface, 5, true);
+        auto *label = make_label(row, tr(labels[i]), kTextPrimary);
+        lv_obj_align(label, LV_ALIGN_LEFT_MID, 12, 0);
+        lv_obj_add_event_cb(row, [](lv_event_t *event) {
+            s_sleep_timer_minutes = static_cast<uint16_t>(
+                reinterpret_cast<uintptr_t>(lv_event_get_user_data(event)));
+            s_sleep_timer_deadline_us = s_sleep_timer_minutes
+                ? esp_timer_get_time() + int64_t(s_sleep_timer_minutes) * 60000000 : 0;
+            navigate_back(View::Player);
+        }, LV_EVENT_CLICKED, reinterpret_cast<void *>(uintptr_t(minutes[i])));
+    }
+}
+#endif
+
+
+
 void reset_player_action_ui()
 {
     s_more_overlay = nullptr;
@@ -633,6 +767,7 @@ void reset_player_action_ui()
     s_bookmarks_overlay = nullptr;
     s_ab_a_button = nullptr;
     s_ab_b_button = nullptr;
+    s_player_favorite_heart_icon = nullptr;
 }
 
 bool is_player_ab_mode_active()
@@ -660,36 +795,51 @@ bool update_player_ab_loop(const lyra::audio::Status &audio_status)
 
 void make_player_action_buttons(lv_obj_t *parent, int y, bool favorite)
 {
+    constexpr int btn_w = 44;
+    constexpr int q_x = 76;
+    constexpr int m_x = 136;
+    constexpr int h_x = 196;
+
     if (s_ab_active) {
-        make_ab_action_button(parent, 76, y, "A", ABAction::SetA, s_ab_has_a,
+        make_ab_action_button(parent, q_x, y, "A", ABAction::SetA, s_ab_has_a,
                               &s_ab_a_button);
-        make_ab_action_button(parent, 136, y, "B", ABAction::SetB, s_ab_has_b,
+        make_ab_action_button(parent, m_x, y, "B", ABAction::SetB, s_ab_has_b,
                               &s_ab_b_button);
-        make_ab_action_button(parent, 196, y, LV_SYMBOL_CLOSE, ABAction::End,
+        make_ab_action_button(parent, h_x, y, LV_SYMBOL_CLOSE, ABAction::End,
                               false, nullptr);
         return;
     }
 
     s_ab_a_button = nullptr;
     s_ab_b_button = nullptr;
-    lv_obj_t *queue = make_button(parent, 76, y, 44, 38, kBackground, 7);
+    lv_obj_t *queue = make_button(parent, q_x, y, btn_w, 38, kBackground, 7);
     lv_obj_t *queue_icon = make_label(queue, LV_SYMBOL_LIST, kTextSecondary);
     lv_obj_center(queue_icon);
     add_route(queue, View::Queue);
 
-    lv_obj_t *more = make_button(parent, 136, y, 44, 38, kBackground, 7);
+    lv_obj_t *more = make_button(parent, m_x, y, btn_w, 38, kBackground, 7);
     lv_obj_t *more_label = make_label(more,
-        tr(lyra::i18n::StringId::MoreEllipsis), kTextSecondary);
+#if defined(LYRA_PLATFORM_DENVER)
+        "\xE2\x80\xA6",
+#else
+        tr(lyra::i18n::StringId::MoreEllipsis),
+#endif
+        kTextSecondary);
+#if defined(LYRA_PLATFORM_DENVER)
+    lv_obj_set_style_text_font(more_label, lyra::font::ui(), 0);
+#else
     lv_obj_set_style_text_font(more_label, &lv_font_montserrat_18, 0);
+#endif
     lv_obj_center(more_label);
     lv_obj_add_event_cb(more, player_more_button_cb, LV_EVENT_CLICKED, nullptr);
 
-    lv_obj_t *heart_button = make_button(parent, 196, y, 44, 38,
+    lv_obj_t *heart_button = make_button(parent, h_x, y, btn_w, 38,
                                          kBackground, 7);
     lv_obj_t *heart = make_label(heart_button,
         favorite ? kHeartFilled : kHeartOutline,
         favorite ? kAccent : kTextPrimary);
     lv_obj_center(heart);
+    s_player_favorite_heart_icon = heart;
     lv_obj_add_event_cb(heart_button, toggle_favorite_cb, LV_EVENT_CLICKED, heart);
 }
 

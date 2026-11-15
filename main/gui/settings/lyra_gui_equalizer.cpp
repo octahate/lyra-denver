@@ -18,7 +18,13 @@ void update_equalizer_gain_label(lv_obj_t *label, int16_t gain_tenths_db, lv_col
 {
     if (!label) return;
     char text[8];
+#if defined(LYRA_PLATFORM_DENVER)
+    const int magnitude = gain_tenths_db < 0 ? -gain_tenths_db : gain_tenths_db;
+    std::snprintf(text, sizeof(text), "%c%d.%d", gain_tenths_db < 0 ? '-' : '+',
+                  magnitude / 10, magnitude % 10);
+#else
     std::snprintf(text, sizeof(text), "%+.1f", static_cast<float>(gain_tenths_db) / 10.0f);
+#endif
     lv_label_set_text(label, text);
     lv_obj_set_style_text_color(label, color, 0);
 }
@@ -117,8 +123,10 @@ void render_equalizer()
     constexpr int kSliderHeight = 234;
     const bool editable = equalizer_is_custom();
     const int16_t *bands = equalizer_preset_bands(s_equalizer_preset);
+#if !defined(LYRA_PLATFORM_DENVER)
     make_aura_equalizer_grid(body);
     make_hud_equalizer_grid(body, 48, kSliderY, 240, kSliderHeight);
+#endif
 
     // A 43 px scale gutter keeps the +6 dB / -6 dB labels entirely clear of
     // the first slider's knob and indicator.

@@ -22,3 +22,17 @@ reference/
 AGENTS.md
 
 misc/
+# Denver-only local inputs, dependencies, and output
+/denver-kmp284-flash-pass1.bin
+/DestBin*.bin
+/denver_lyra_native/.toolchain
+/denver_lyra_native/lvgl/
+/denver_lyra_usb/*.bin
+/denver_lyra_usb/*.img
+/denver_lyra_usb/*.dylib
+/denver_lyra_usb/.emulator*/
+/denver_lyra_usb/results/
+/denver_hardware_lab_04_3/results/
+__pycache__/
+.venv/
+.DS_Store

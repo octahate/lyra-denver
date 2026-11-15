@@ -8,7 +8,12 @@
 #ifdef __cplusplus
 #include <cstddef>
 #include <cstdio>
+#if defined(LYRA_PLATFORM_DENVER)
+#include <cstdint>
+using TickType_t = uint32_t;
+#else
 #include "freertos/FreeRTOS.h"
+#endif
 #else
 #include <stddef.h>
 #include <stdio.h>
@@ -27,7 +32,11 @@ enum class Client : unsigned char {
 // particular, callers must release it before doing JPEG/PNG work.
 bool init();
 bool audio_waiting();
+#if defined(LYRA_PLATFORM_DENVER)
+bool acquire(Client client, TickType_t timeout = UINT32_MAX);
+#else
 bool acquire(Client client, TickType_t timeout = portMAX_DELAY);
+#endif
 void release(Client client);
 
 size_t read(FILE *file, void *buffer, size_t size, Client client);

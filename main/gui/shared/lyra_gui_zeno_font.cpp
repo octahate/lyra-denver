@@ -99,6 +99,9 @@ lv_font_t make_scaled_font(const int *pixels)
 
 const lv_font_t *zeno_heading_font(bool large)
 {
+#if defined(LYRA_PLATFORM_DENVER)
+    return lyra::font::ui();
+#else
     static const lv_font_t unicode_heading = make_scaled_font(&kHeadingPixels);
     static const lv_font_t unicode_menu = make_scaled_font(&kMenuPixels);
     static lv_font_t heading = lv_font_montserrat_28;
@@ -112,6 +115,7 @@ const lv_font_t *zeno_heading_font(bool large)
     menu.base_line = unicode_menu.base_line;
     menu.fallback = &unicode_menu;
     return large ? &menu : &heading;
+#endif
 }
 
 } // namespace lyra::gui::internal

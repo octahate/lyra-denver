@@ -209,7 +209,11 @@ void make_aura_transport(lv_obj_t *parent, int y)
             size, size, play ? kAccentSurface : kSurface, LV_RADIUS_CIRCLE);
         lv_obj_t *icon = make_label(button, i == 0 ? LV_SYMBOL_PREV : i == 2 ? LV_SYMBOL_NEXT : LV_SYMBOL_PLAY,
                                     play ? kTextOnAccent : kAccent);
+#if defined(LYRA_PLATFORM_DENVER)
+        lv_obj_set_style_text_font(icon, lyra::font::ui(), 0);
+#else
         lv_obj_set_style_text_font(icon, &lv_font_montserrat_28, 0);
+#endif
         lv_obj_center(icon);
         if (play) {
             s_aura_play_icon = icon;

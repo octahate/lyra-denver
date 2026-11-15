@@ -5,6 +5,10 @@
 
 #include "../lyra_gui_internal.h"
 
+#if defined(LYRA_PLATFORM_DENVER)
+#include "lyra_denver_catalog.h"
+#endif
+
 namespace lyra::gui::internal {
 
 namespace {
@@ -461,24 +465,26 @@ void render_album_detail()
     lv_obj_t *body = make_scroll_body(72);
     lv_obj_t *summary = make_box(body, 7, 0, 306, 122, kSurface, 7, true);
     make_album_art(summary, 8, 8, 106, 106, track);
+    constexpr int kTextX = 124;
+    constexpr int kTextW = 174;
     lv_obj_t *name = make_label(summary, album.name, kTextPrimary);
     lv_obj_set_style_text_font(name, lyra::font::ui(), 0);
-    make_marquee(name, 174);
-    lv_obj_set_pos(name, 124, 12);
+    make_marquee(name, kTextW);
+    lv_obj_set_pos(name, kTextX, 12);
     lv_obj_t *artist = make_label(summary, track.artist, kTextSecondary);
-    make_marquee(artist, 174);
-    lv_obj_set_pos(artist, 124, 40);
+    make_marquee(artist, kTextW);
+    lv_obj_set_pos(artist, kTextX, 40);
     // genre can occupy kMaxName - 1 bytes and year up to 7 bytes.
     char tags[lyra::media::kMaxName + 11];
     std::snprintf(tags, sizeof(tags), "%s / %s", track.genre, track.year);
     lv_obj_t *tag_label = make_label(summary, tags, kTextMuted);
-    make_marquee(tag_label, 174);
-    lv_obj_set_pos(tag_label, 124, 65);
+    make_marquee(tag_label, kTextW);
+    lv_obj_set_pos(tag_label, kTextX, 65);
     char count[28];
     format_count(lyra::i18n::StringId::AlbumTrackCount,
                  static_cast<uint32_t>(album.track_count), count, sizeof(count));
     lv_obj_t *count_label = make_label(summary, count, kAccent);
-    lv_obj_set_pos(count_label, 124, 91);
+    lv_obj_set_pos(count_label, kTextX, 91);
     if (s_queue_add_mode) {
         lv_obj_t *queue_button = make_button(summary, 259, 80, 38, 34, kAccentDark, 5);
         lv_obj_t *queue_icon = make_label(queue_button, LV_SYMBOL_PLUS, kTextOnAccent);
@@ -533,8 +539,15 @@ void folder_back_cb(lv_event_t *)
 void render_folders(bool detail)
 {
     if (!detail) copy_ui_text(s_folder_path, sizeof(s_folder_path), "/sdcard");
-    make_header(detail ? s_folder_path + std::strlen("/sdcard/") :
-                         tr(lyra::i18n::StringId::BrowseFolders),
+    const char *title = tr(lyra::i18n::StringId::BrowseFolders);
+    if (detail) {
+#if defined(LYRA_PLATFORM_DENVER)
+        title = lyra::media::denver_browser_name(s_folder_path, true);
+#else
+        title = s_folder_path + std::strlen("/sdcard/");
+#endif
+    }
+    make_header(title,
                 detail ? View::Folders : View::Menu, true,
                 detail ? tr(lyra::i18n::StringId::MicroSdBadge) : nullptr,
                 detail ? folder_back_cb : nullptr);
@@ -572,17 +585,20 @@ void render_folders(bool detail)
         s_folder_path, first_folder, s_folder_names, folder_capacity, &total_folders);
     for (size_t i = 0; i < s_folder_count; ++i) {
         const int y = detail_offset + static_cast<int>(row++) * 58;
+        char child_path[lyra::media::kMaxPath];
+        copy_ui_text(child_path, sizeof(child_path), s_folder_path);
+        const bool path_valid = append_ui_text(child_path, sizeof(child_path), "/") &&
+            append_ui_text(child_path, sizeof(child_path), s_folder_names[i]);
+        const char *name = s_folder_names[i];
+#if defined(LYRA_PLATFORM_DENVER)
+        if (path_valid) name = lyra::media::denver_browser_name(child_path, true);
+#endif
         lv_obj_t *folder = make_row(list, y, LV_SYMBOL_DIRECTORY,
-                                    s_folder_names[i], tr(lyra::i18n::StringId::Folder),
+                                    name, tr(lyra::i18n::StringId::Folder),
                                     View::FolderDetail, 54);
         lv_obj_remove_event_cb(folder, route_cb);
         lv_obj_add_event_cb(folder, folder_cb, LV_EVENT_CLICKED, reinterpret_cast<void *>(i));
-        char child_path[lyra::media::kMaxPath];
-        copy_ui_text(child_path, sizeof(child_path), s_folder_path);
-        if (append_ui_text(child_path, sizeof(child_path), "/") &&
-            append_ui_text(child_path, sizeof(child_path), s_folder_names[i])) {
-            if (s_queue_add_mode) add_folder_queue_button(folder, child_path);
-        }
+        if (path_valid && s_queue_add_mode) add_folder_queue_button(folder, child_path);
     }
     lyra::media::FolderFile files[lyra::media::kTrackPageSize];
     const size_t file_offset = first_entry > total_folders ? first_entry - total_folders : 0;
@@ -600,9 +616,29 @@ void render_folders(bool detail)
                 lv_obj_t *error = make_label(list, tr(lyra::i18n::StringId::FileOpenFailed), kTextMuted);
                 lv_obj_set_pos(error, 12, y + 16);
             }
-        } else {
+        }
+#if defined(LYRA_PLATFORM_DENVER)
+        else if (files[i].kind == lyra::media::FileKind::Playlist) {
+            const char *filename = lyra::media::denver_browser_name(files[i].path, false);
+            auto *saved = static_cast<char *>(lv_malloc(std::strlen(files[i].path) + 1));
+            if (!saved) continue;
+            std::strcpy(saved, files[i].path);
+            lv_obj_t *playlist = make_row(list, y, LV_SYMBOL_FILE, filename,
+                                          tr(lyra::i18n::StringId::Playlists), View::FolderPlaylist, 54);
+            lv_obj_remove_event_cb(playlist, route_cb);
+            lv_obj_add_event_cb(playlist, [](lv_event_t *event) {
+                lv_event_stop_bubbling(event);
+                open_folder_playlist(static_cast<const char *>(lv_event_get_user_data(event)));
+            }, LV_EVENT_CLICKED, saved);
+            lv_obj_add_event_cb(playlist, [](lv_event_t *event) {
+                lv_free(lv_event_get_user_data(event));
+            }, LV_EVENT_DELETE, saved);
+        }
+#else
+        else {
             make_document_row(list, y, files[i]);
         }
+#endif
     }
     make_page_controls(list, detail_offset + static_cast<int>(row) * 58 + 4, total_entries);
     if (row == 0) make_label(list, tr(lyra::i18n::StringId::FolderNoSupportedFiles), kTextMuted);
@@ -627,6 +663,27 @@ void smart_playlist_cb(lv_event_t *event)
     s_list_page = 0;
     s_playlist_manage_mode = false;
     render(View::PlaylistDetail);
+}
+
+void add_playlist_track_cb(lv_event_t *event)
+{
+    const size_t track_index = reinterpret_cast<uintptr_t>(lv_event_get_user_data(event));
+    if (lyra::media::add_to_playlist(s_selected_playlist, track_index) == ESP_OK) {
+        while (s_navigation_depth) {
+            const NavigationState state = pop_navigation_state();
+            if (state.view == View::PlaylistDetail) {
+                restore_navigation_state(state);
+                return;
+            }
+        }
+        render(View::PlaylistDetail);
+    }
+}
+
+void render_playlist_add()
+{
+    s_playlist_add_mode = true;
+    render_library();
 }
 
 void open_playlist_add_cb(lv_event_t *)

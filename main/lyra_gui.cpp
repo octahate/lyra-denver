@@ -9,15 +9,114 @@
 #include <cstdint>
 #include <cstring>
 
-#include "esp_heap_caps.h"
-#include "esp_log.h"
-#include "lyra_board.h"
-#include "lyra_font.h"
-#include "lyra_png.h"
-
 #include "gui/lyra_gui_internal.h"
 
 using namespace lyra::gui::internal;
+
+bool lyra_gui_platform_back()
+{
+    if (!s_screen || s_setup_pending) return false;
+    if (close_notice()) return false;
+    if (s_volume_popup) {
+        close_volume_popup();
+        return false;
+    }
+    if (s_queue_add_popup) {
+        lv_obj_delete(s_queue_add_popup);
+        return false;
+    }
+    if (s_view == View::Menu) return true;
+    nav_back_cb(nullptr);
+    return false;
+}
+
+void lyra_gui_platform_volume(int direction)
+{
+    if (!s_screen || !direction) return;
+    const int current = display_volume_percent(lyra::audio::status().volume_percent);
+    const auto display = static_cast<uint8_t>(std::clamp(current + (direction > 0 ? 5 : -5), 0, 100));
+    const auto volume = audio_volume_percent_from_display(display);
+    if (lyra::audio::set_volume(volume) != ESP_OK) return;
+    update_status_volume_label(volume);
+    if (s_volume_popup) {
+        close_volume_popup();
+        show_volume_popup_cb(nullptr);
+    } else {
+        lyra::audio::save_volume();
+    }
+}
+
+bool lyra_gui_platform_swipe(int direction)
+{
+    if (!s_screen || s_setup_pending) return false;
+
+#if defined(LYRA_PLATFORM_DENVER)
+    if ((s_view == View::About || s_view == View::DisplaySettings || s_view == View::ThemeOptions) &&
+        (direction == 2 || direction == 3) && s_scroll_body) {
+        lv_obj_scroll_by_bounded(s_scroll_body, 0, direction == 2 ? -96 : 96, LV_ANIM_OFF);
+        return true;
+    }
+#endif
+    if (s_view == View::Player) {
+        if (direction == 0) {
+            request_manual_queue_move(1);
+            return true;
+        } else if (direction == 1) {
+            request_manual_queue_move(-1);
+            return true;
+        } else if (direction == 2 || direction == 3) {
+#if defined(LYRA_PLATFORM_DENVER)
+            lyra_gui_platform_volume(direction == 2 ? 1 : -1);
+#else
+            player_toggle_lyrics(direction);
+#endif
+            return true;
+        }
+    }
+
+#if !defined(LYRA_PLATFORM_DENVER)
+    if (s_view == View::FileViewer) {
+        return file_viewer_handle_swipe(direction);
+    }
+#endif
+
+    if (s_view == View::Calendar) {
+        if (direction == 0) {
+            calendar_shift_month(1);
+            return true;
+        } else if (direction == 1) {
+            calendar_shift_month(-1);
+            return true;
+        }
+    }
+
+    if (s_list_page_count > 1) {
+        if (direction == 0 || direction == 2) {
+            if (s_list_page + 1 < s_list_page_count) {
+                ++s_list_page;
+                render(s_view);
+                return true;
+            }
+        } else if (direction == 1 || direction == 3) {
+            if (s_list_page > 0) {
+                --s_list_page;
+                render(s_view);
+                return true;
+            }
+        }
+    }
+
+    return false;
+}
+
+#if defined(LYRA_PLATFORM_DENVER)
+esp_err_t lyra_gui_platform_save_queue()
+{
+    const auto audio_status = lyra::audio::status();
+    const esp_err_t stopped = lyra::audio::stop_and_wait(0);
+    return stopped == ESP_OK ? save_active_queue_snapshot(audio_status) : stopped;
+}
+#endif
 
 esp_err_t lyra_gui_show_boot(lv_display_t *display)
 {
@@ -77,7 +176,7 @@ esp_err_t lyra_gui_start(lv_display_t *display)
     s_library_tab = LibraryTab::Songs;
     s_artist_detail_tab = ArtistDetailTab::Songs;
     s_sort_section = lyra::media::SortSection::Songs;
-    s_navigation_depth = 0;
+    while (s_navigation_depth) pop_navigation_state();
     s_scroll_body = nullptr;
     s_pending_scroll_restore_y = -1;
     s_playback_scope = PlaybackScope::Single;
@@ -101,7 +200,9 @@ esp_err_t lyra_gui_start(lv_display_t *display)
     s_dark_mode = true;
     s_listening_hub = true;
     s_theme = Theme::Standard;
+#if !defined(LYRA_PLATFORM_DENVER)
     s_neon_hud = false;
+#endif
     s_accent_colour = 0;
     s_speaker_output_enabled = lyra::audio::kDefaultSpeakerOutputEnabled;
     s_equalizer_preset = EqualizerPreset::Custom;
@@ -153,7 +254,11 @@ esp_err_t lyra_gui_start(lv_display_t *display)
     s_seen_sorting_generation = status.sorting_generation;
     s_seen_search_generation = lyra::media::search_status().generation;
     render(s_setup_pending ? View::SetupWelcome : View::Menu);
+#if defined(LYRA_PLATFORM_DENVER)
+    lv_timer_create(player_progress_poll_cb, 100, nullptr);
+#else
     lv_timer_create(player_progress_poll_cb, 250, nullptr);
+#endif
     // The crossfade envelope must not force full player-screen redraws. Keep
     // its gain work isolated from normal progress/UI refreshes.
     lv_timer_create(crossfade_poll_cb, 100, nullptr);

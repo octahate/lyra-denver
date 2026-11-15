@@ -16,6 +16,16 @@ void format_file_date(uint64_t modified_time, char *output, size_t capacity)
     }
     const std::time_t timestamp = static_cast<std::time_t>(modified_time);
     std::tm local{};
+#if defined(LYRA_PLATFORM_DENVER)
+    // The native catalog carries UTC dates and uses the English UI.
+    if (gmtime_r(&timestamp, &local)) {
+        std::snprintf(output, capacity, "%04d-%02d-%02d %02d:%02d",
+                      local.tm_year + 1900, local.tm_mon + 1, local.tm_mday,
+                      local.tm_hour, local.tm_min);
+    } else {
+        copy_ui_text(output, capacity, tr(lyra::i18n::StringId::Unavailable));
+    }
+#else
     const auto language = lyra::i18n::current_language();
     const char *date_format = "%Y-%m-%d %H:%M";
     if (language == lyra::i18n::Language::German) {
@@ -35,6 +45,7 @@ void format_file_date(uint64_t modified_time, char *output, size_t capacity)
         std::strftime(output, capacity, date_format, &local) == 0) {
         copy_ui_text(output, capacity, tr(lyra::i18n::StringId::Unavailable));
     }
+#endif
 }
 
 void format_track_format(const lyra::media::Track &track, char *output, size_t capacity)

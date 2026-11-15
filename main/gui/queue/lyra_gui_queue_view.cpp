@@ -196,11 +196,29 @@ struct MenuEntry {
 
 constexpr MenuEntry kListeningDestinations[] = {
     {lyra::i18n::StringId::MusicLibrary, View::Library, LV_SYMBOL_AUDIO},
-    {lyra::i18n::StringId::Search, View::Search, LV_SYMBOL_EDIT},
+    {lyra::i18n::StringId::Search, View::Search, LV_SYMBOL_EYE_OPEN},
     {lyra::i18n::StringId::Queue, View::Queue, LV_SYMBOL_LIST},
-    {lyra::i18n::StringId::Apps, View::Apps, LV_SYMBOL_LIST},
+    {lyra::i18n::StringId::Apps, View::Apps, LV_SYMBOL_HOME},
 };
 
+#if defined(LYRA_PLATFORM_DENVER)
+constexpr MenuEntry kUtilityDestinations[] = {
+    {lyra::i18n::StringId::BrowseFolders, View::Folders, LV_SYMBOL_DIRECTORY},
+    {lyra::i18n::StringId::Playlists, View::Playlists, LV_SYMBOL_FILE},
+    {lyra::i18n::StringId::Settings, View::Settings, LV_SYMBOL_SETTINGS},
+};
+
+constexpr MenuEntry kClassicDestinations[] = {
+    {lyra::i18n::StringId::NowPlaying, View::Player, LV_SYMBOL_PLAY},
+    {lyra::i18n::StringId::MusicLibrary, View::Library, LV_SYMBOL_AUDIO},
+    {lyra::i18n::StringId::BrowseFolders, View::Folders, LV_SYMBOL_DIRECTORY},
+    {lyra::i18n::StringId::Queue, View::Queue, LV_SYMBOL_LIST},
+    {lyra::i18n::StringId::Playlists, View::Playlists, LV_SYMBOL_FILE},
+    {lyra::i18n::StringId::Search, View::Search, LV_SYMBOL_EYE_OPEN},
+    {lyra::i18n::StringId::Apps, View::Apps, LV_SYMBOL_HOME},
+    {lyra::i18n::StringId::Settings, View::Settings, LV_SYMBOL_SETTINGS},
+};
+#else
 constexpr MenuEntry kUtilityDestinations[] = {
     {lyra::i18n::StringId::BrowseFolders, View::Folders, LV_SYMBOL_DIRECTORY},
     {lyra::i18n::StringId::Equalizer, View::Equalizer, LV_SYMBOL_VOLUME_MID},
@@ -217,6 +235,7 @@ constexpr MenuEntry kClassicDestinations[] = {
     {lyra::i18n::StringId::Apps, View::Apps, LV_SYMBOL_LIST},
     {lyra::i18n::StringId::Settings, View::Settings, LV_SYMBOL_SETTINGS},
 };
+#endif
 
 constexpr uint32_t kCutePrimaryColors[] = {0xFFD6ED, 0xF3EDFF, 0xEDF7FF, 0xEDF9F5};
 constexpr uint32_t kCuteUtilityColors[] = {0xF6EEFF, 0xEEF5FF, 0xFFF0F7};
@@ -401,13 +420,21 @@ void render_classic_menu()
         lv_obj_t *banner = make_box(s_screen, 0, kStatusHeight, kScreenWidth, 68, kBackground);
         lv_obj_set_style_bg_opa(banner, LV_OPA_TRANSP, 0);
         lv_obj_t *brand = make_label(banner, "Lyra", kAccent);
+#if defined(LYRA_PLATFORM_DENVER)
+        lv_obj_set_style_text_font(brand, lyra::font::ui(), 0);
+#else
         lv_obj_set_style_text_font(brand, &lv_font_montserrat_28, 0);
+#endif
         lv_obj_set_pos(brand, 16, 5);
         lv_obj_t *subtitle = make_label(banner, "Emotivate", kTextSecondary);
         lv_obj_set_pos(subtitle, 18, 37);
         lv_obj_t *play = make_button(banner, 250, 7, 52, 52, kSurface, LV_RADIUS_CIRCLE);
         lv_obj_t *icon = make_label(play, LV_SYMBOL_PLAY, kAccent);
+#if defined(LYRA_PLATFORM_DENVER)
+        lv_obj_set_style_text_font(icon, lyra::font::ui(), 0);
+#else
         lv_obj_set_style_text_font(icon, &lv_font_montserrat_28, 0);
+#endif
         lv_obj_center(icon);
         lv_obj_add_event_cb(play, [](lv_event_t *) { show_now_playing(); },
                             LV_EVENT_CLICKED, nullptr);
@@ -453,7 +480,8 @@ void render_classic_menu()
 
 void render_standard_menu(lv_obj_t *body)
 {
-    make_menu_playback_entry(body, 8, 5, 304, 104);
+    constexpr int kPlaybackWidth = 304;
+    make_menu_playback_entry(body, 8, 5, kPlaybackWidth, 104);
     constexpr int x[] = {9, 164, 9, 164};
     constexpr int y[] = {116, 116, 194, 194};
     for (size_t i = 0; i < 4; ++i) {

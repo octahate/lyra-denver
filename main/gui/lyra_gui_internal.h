@@ -15,6 +15,9 @@
 #include <cstring>
 #include <ctime>
 
+#if defined(LYRA_PLATFORM_DENVER)
+#include "lyra_denver_gui_platform.h"
+#else
 #include "esp_chip_info.h"
 #include "esp_err.h"
 #include "esp_heap_caps.h"
@@ -28,8 +31,11 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
-#include "lyra_audio.h"
 #include "lyra_board.h"
+#include "nvs.h"
+#include "nvs_flash.h"
+#endif
+#include "lyra_audio.h"
 #include "lyra_boot_test.h"
 #include "lyra_clock.h"
 #include "lyra_font.h"
@@ -40,10 +46,100 @@
 #include "lyra_media.h"
 #include "lyra_png.h"
 #include "lyra_sd.h"
-#include "nvs.h"
-#include "nvs_flash.h"
 
 namespace lyra::gui::internal {
+
+#if defined(LYRA_PLATFORM_DENVER)
+// Scale Lyra's 320x480 logical widget coordinates to Denver's native 240x320
+// LVGL canvas so fonts, icons, and borders render at 1:1 physical LCD pixels.
+constexpr int32_t denver_scale_x(int32_t v)
+{
+    return v == LV_SIZE_CONTENT ? v : (v > 0 && v < 2 ? 1 : (v * 3 + (v >= 0 ? 2 : -2)) / 4);
+}
+
+constexpr int32_t denver_scale_y(int32_t v)
+{
+    return v == LV_SIZE_CONTENT ? v : (v > 0 && v < 2 ? 1 : (v * 2 + (v >= 0 ? 1 : -1)) / 3);
+}
+
+constexpr int32_t denver_scale_align_y(lv_align_t align, int32_t y_ofs)
+{
+    if (align == LV_ALIGN_LEFT_MID || align == LV_ALIGN_RIGHT_MID || align == LV_ALIGN_CENTER) {
+        if (y_ofs <= -8 && y_ofs >= -12) return -7;
+        if (y_ofs >= 8 && y_ofs <= 12) return 7;
+    }
+    return denver_scale_y(y_ofs);
+}
+
+inline void denver_lv_obj_set_pos(lv_obj_t *obj, int32_t x, int32_t y)
+{
+    ::lv_obj_set_pos(obj, denver_scale_x(x), denver_scale_y(y));
+}
+
+inline void denver_lv_obj_set_x(lv_obj_t *obj, int32_t x)
+{
+    ::lv_obj_set_x(obj, denver_scale_x(x));
+}
+
+inline void denver_lv_obj_set_y(lv_obj_t *obj, int32_t y)
+{
+    ::lv_obj_set_y(obj, denver_scale_y(y));
+}
+
+inline void denver_lv_obj_set_size(lv_obj_t *obj, int32_t w, int32_t h)
+{
+    ::lv_obj_set_size(obj, denver_scale_x(w), denver_scale_y(h));
+}
+
+inline void denver_lv_obj_set_width(lv_obj_t *obj, int32_t w)
+{
+    ::lv_obj_set_width(obj, denver_scale_x(w));
+}
+
+inline void denver_lv_obj_set_height(lv_obj_t *obj, int32_t h)
+{
+    ::lv_obj_set_height(obj, denver_scale_y(h));
+}
+
+inline void denver_lv_obj_align(lv_obj_t *obj, lv_align_t align, int32_t x_ofs, int32_t y_ofs)
+{
+    if (x_ofs == 0 &&
+        (align == LV_ALIGN_CENTER || align == LV_ALIGN_TOP_MID || align == LV_ALIGN_BOTTOM_MID) &&
+        lv_obj_check_type(obj, &lv_label_class)) {
+        lv_obj_set_style_text_align(obj, LV_TEXT_ALIGN_CENTER, 0);
+    }
+    ::lv_obj_align(obj, align, denver_scale_x(x_ofs), denver_scale_align_y(align, y_ofs));
+}
+
+inline void denver_lv_obj_center(lv_obj_t *obj)
+{
+    if (lv_obj_check_type(obj, &lv_label_class)) {
+        lv_obj_set_style_text_align(obj, LV_TEXT_ALIGN_CENTER, 0);
+    }
+    ::lv_obj_center(obj);
+}
+
+inline int32_t denver_lv_obj_get_width(const lv_obj_t *obj)
+{
+    return (::lv_obj_get_width(obj) * 4 + 1) / 3;
+}
+
+inline int32_t denver_lv_obj_get_height(const lv_obj_t *obj)
+{
+    return (::lv_obj_get_height(obj) * 3 + 1) / 2;
+}
+
+#define lv_obj_set_pos(obj, x, y) ::lyra::gui::internal::denver_lv_obj_set_pos((obj), (x), (y))
+#define lv_obj_set_x(obj, x) ::lyra::gui::internal::denver_lv_obj_set_x((obj), (x))
+#define lv_obj_set_y(obj, y) ::lyra::gui::internal::denver_lv_obj_set_y((obj), (y))
+#define lv_obj_set_size(obj, w, h) ::lyra::gui::internal::denver_lv_obj_set_size((obj), (w), (h))
+#define lv_obj_set_width(obj, w) ::lyra::gui::internal::denver_lv_obj_set_width((obj), (w))
+#define lv_obj_set_height(obj, h) ::lyra::gui::internal::denver_lv_obj_set_height((obj), (h))
+#define lv_obj_align(obj, align, x_ofs, y_ofs) ::lyra::gui::internal::denver_lv_obj_align((obj), (align), (x_ofs), (y_ofs))
+#define lv_obj_center(obj) ::lyra::gui::internal::denver_lv_obj_center((obj))
+#define lv_obj_get_width(obj) ::lyra::gui::internal::denver_lv_obj_get_width((obj))
+#define lv_obj_get_height(obj) ::lyra::gui::internal::denver_lv_obj_get_height((obj))
+#endif
 
 using lyra::i18n::format_count;
 using lyra::i18n::format_float;
@@ -143,7 +239,11 @@ struct NavigationState {
     char folder_path[lyra::media::kMaxPath];
     char folder_playlist_path[lyra::media::kMaxPath];
 };
+#if defined(LYRA_PLATFORM_DENVER)
+constexpr size_t kNavigationDepth = 8;
+#else
 constexpr size_t kNavigationDepth = 16;
+#endif
 
 struct ArtistDetailListContext;
 struct AlbumListContext;
@@ -152,15 +252,28 @@ extern bool s_dark_mode;
 extern bool s_listening_hub;
 using Theme = lyra::gui_settings::Theme;
 extern Theme s_theme;
+#if defined(LYRA_PLATFORM_DENVER)
+constexpr bool is_zeno_theme() { return false; }
+constexpr bool is_aura_theme() { return false; }
+constexpr bool is_cute_theme() { return false; }
+constexpr bool is_standard_theme() { return true; }
+constexpr bool s_neon_hud = false;
+bool denver_view_available(View view);
+#else
 inline bool is_zeno_theme() { return s_theme == Theme::Zeno; }
 inline bool is_aura_theme() { return s_theme == Theme::Aura; }
 inline bool is_cute_theme() { return s_theme == Theme::CutePink; }
 inline bool is_standard_theme() { return s_theme == Theme::Standard; }
+extern bool s_neon_hud;
+#endif
 // s_dark_mode remains the user's Standard preference, even in fixed themes.
 inline bool uses_dark_palette() {
+#if defined(LYRA_PLATFORM_DENVER)
+    return s_dark_mode;
+#else
     return is_zeno_theme() || s_theme == Theme::NeonSky || (is_standard_theme() && s_dark_mode);
+#endif
 }
-extern bool s_neon_hud;
 extern uint8_t s_accent_colour;
 extern lv_color_t kBackground;
 extern lv_color_t kSurface;
@@ -193,6 +306,11 @@ extern lv_obj_t *s_player_progress_bar;
 extern lv_obj_t *s_player_progress_touch;
 extern lv_obj_t *s_player_elapsed_label;
 extern lv_obj_t *s_player_duration_label;
+extern lv_obj_t *s_player_title_label;
+extern lv_obj_t *s_player_artist_label;
+extern lv_obj_t *s_player_album_label;
+extern lv_obj_t *s_player_queue_position_label;
+extern lv_obj_t *s_player_favorite_heart_icon;
 extern lv_obj_t *s_scan_overlay;
 extern lv_obj_t *s_scan_count_label;
 extern lv_obj_t *s_scan_phase_label;
@@ -231,6 +349,7 @@ extern int32_t s_player_progress_drag_value;
 extern bool s_gapless;
 extern bool s_replay_gain;
 extern bool s_quick_seek;
+extern bool s_spectrum_enabled;
 extern uint8_t s_crossfade_seconds;
 extern uint8_t s_brightness_percent;
 extern DateFormat s_date_format;
@@ -272,7 +391,7 @@ extern char s_playlist_name[lyra::media::kMaxName];
 extern char s_track_list_title[lyra::media::kMaxName];
 extern char s_folder_path[lyra::media::kMaxPath];
 extern char s_playback_folder_path[lyra::media::kMaxPath];
-extern char s_folder_names[32][lyra::media::kMaxName];
+extern char s_folder_names[lyra::media::kTrackPageSize][lyra::media::kMaxName];
 extern size_t s_folder_count;
 extern uint32_t s_seen_catalog_generation;
 extern uint32_t s_seen_artwork_generation;
@@ -280,7 +399,11 @@ extern uint32_t s_seen_duration_generation;
 extern uint32_t s_seen_sorting_generation;
 extern bool s_seen_scanning;
 extern uint32_t s_seen_search_generation;
+#if defined(LYRA_PLATFORM_DENVER)
+extern NavigationState *s_navigation[kNavigationDepth];
+#else
 extern NavigationState s_navigation[kNavigationDepth];
+#endif
 extern size_t s_navigation_depth;
 extern PlaybackScope s_playback_scope;
 extern lyra::media::GroupKind s_playback_group_kind;
@@ -360,6 +483,7 @@ void copy_ui_text(char *destination, size_t capacity, const char *source);
 bool append_ui_text(char *destination, size_t capacity, const char *suffix);
 NavigationState capture_navigation_state();
 void push_navigation_state();
+NavigationState pop_navigation_state();
 void restore_navigation_state(const NavigationState &state);
 void restore_navigation_state(const NavigationState &state, size_t list_page);
 void navigate_to(View target);
@@ -383,6 +507,8 @@ void add_route(lv_obj_t *object, View target);
 View back_view(View view);
 void nav_back_cb(lv_event_t *);
 void reset_shuffle_queue();
+size_t *allocate_queue_indices(size_t capacity = lyra::media::kMaxTracks);
+void free_queue_indices(size_t *indices);
 void clear_saved_queue();
 void discard_pending_saved_queue();
 bool restore_saved_queue_if_pending();
@@ -410,7 +536,11 @@ void prepare_automatic_successor(const lyra::audio::Status &audio_status);
 void sync_audio_handoff(const lyra::audio::Status &audio_status);
 bool begin_crossfade_pause();
 void request_manual_queue_move(int direction);
+void player_toggle_lyrics(int direction);
+bool file_viewer_handle_swipe(int direction);
+void calendar_shift_month(int direction);
 void nav_play_cb(lv_event_t *);
+void update_virtual_transport();
 void nav_previous_cb(lv_event_t *);
 void nav_next_cb(lv_event_t *);
 bool restart_current_track();
@@ -428,6 +558,7 @@ lv_obj_t *make_header(const char *title, View back, bool show_back = false, cons
 void make_queue_add_mode_toggle(lv_obj_t *parent, int x, int y, int width = 40, int height = 36);
 void dismiss_overlay_cb(lv_event_t *event);
 void show_notice(const char *title_text, const char *message_text);
+bool close_notice();
 lv_obj_t *make_row(lv_obj_t *parent, int y, const char *icon_text, const char *title, const char *subtitle, View target, int height = 54);
 void release_boot_image();
 bool load_brand_logo();
@@ -450,6 +581,7 @@ void search_album_result_cb(lv_event_t *event);
 void search_artist_result_cb(lv_event_t *event);
 void render_file_viewer();
 void open_document_file(const char *path, lyra::media::FileKind kind, View back_view);
+bool app_files_open_adjacent(View view, const char *current_path, int offset);
 View file_viewer_back_view();
 extern char s_folder_playlist_path[lyra::media::kMaxPath];
 void open_folder_playlist(const char *path);
@@ -588,6 +720,7 @@ void update_player_progress_seek_preview(uint32_t position_ms, uint32_t duration
 void update_player_progress();
 void reset_player_lyrics_state();
 void render_player();
+void update_player_track();
 void update_equalizer_gain_label(lv_obj_t *label, int16_t gain_tenths_db, lv_color_t color);
 void equalizer_slider_cb(lv_event_t *event);
 void equalizer_slider_released_cb(lv_event_t *);
@@ -636,10 +769,14 @@ void make_playback_option_row(lv_obj_t *parent, int y, const char *title, bool a
 void crossfade_option_cb(lv_event_t *event);
 void sleep_timer_option_cb(lv_event_t *event);
 void render_crossfade_options();
+#if defined(LYRA_PLATFORM_DENVER)
+void render_denver_sleep_timer_options();
+#else
 void render_sleep_timer_options();
+#endif
 void render_settings_menu();
 void scan_library_cb(lv_event_t *);
-void save_active_queue_snapshot(const lyra::audio::Status &audio_status);
+esp_err_t save_active_queue_snapshot(const lyra::audio::Status &audio_status);
 void power_action_task(void *context);
 void confirm_power_action_cb(lv_event_t *event);
 void cancel_power_action_cb(lv_event_t *event);

@@ -14,7 +14,11 @@ namespace lyra::media {
 
 // Product ceiling. Full Track records live in the MicroSD catalog; only compact
 // ordering/path indexes and a small record cache remain resident in PSRAM.
+#if defined(LYRA_PLATFORM_DENVER)
+constexpr size_t kMaxTracks = 256;
+#else
 constexpr size_t kMaxTracks = 10000;
+#endif
 constexpr size_t kMaxPlaylists = 32;
 constexpr size_t kMaxPath = 256;
 constexpr size_t kMaxName = 96;
@@ -49,6 +53,9 @@ struct Track {
     // Standard ReplayGain track adjustment in tenths of a decibel. Zero is
     // both the neutral value and the fallback for files without the tag.
     int16_t replay_gain_tenths_db;
+#if defined(LYRA_PLATFORM_DENVER)
+    uint32_t artwork_key;
+#endif
 };
 
 struct Playlist {

@@ -6,10 +6,20 @@
 #include "lyra_i18n.h"
 
 #include <cstdio>
+#include <cstring>
 
 namespace lyra::i18n {
 namespace {
 
+#if defined(LYRA_PLATFORM_DENVER)
+struct CatalogEntry {
+    const char *text;
+    const char *many;
+};
+
+#define LYRA_I18N_COUNT(id, en_one, en_many, ...) {en_one, en_many},
+#define LYRA_I18N_ENTRY(id, en, ...) {en, en},
+#else
 struct CatalogEntry {
     const char *text[kLanguageCount];
     const char *one[kLanguageCount];
@@ -34,6 +44,7 @@ struct CatalogEntry {
       {en, fr, de, es, it, ja, ko, ru, zh_hans, zh_hant}, \
       {en, fr, de, es, it, ja, ko, ru, zh_hans, zh_hant}, \
       {en, fr, de, es, it, ja, ko, ru, zh_hans, zh_hant} },
+#endif
 static const CatalogEntry kCatalog[] = {
 #include "../../tools/i18n/lyra_i18n_catalog.inc"
 };
@@ -48,6 +59,12 @@ size_t index_of(StringId id)
     return index < static_cast<size_t>(StringId::Count) ? index : 0;
 }
 
+#if defined(LYRA_PLATFORM_DENVER)
+const char *count_format(const CatalogEntry &entry, Language, uint32_t count)
+{
+    return count == 1 ? entry.text : entry.many;
+}
+#else
 size_t language_index(Language language)
 {
     const size_t index = static_cast<size_t>(language);
@@ -75,6 +92,7 @@ const char *count_format(const CatalogEntry &entry, Language language, uint32_t 
     }
     return count == 1 ? entry.one[index] : entry.many[index];
 }
+#endif
 
 bool uses_decimal_comma(Language language)
 {
@@ -92,7 +110,12 @@ const char *tr(StringId id)
 
 const char *tr(StringId id, Language language)
 {
+#if defined(LYRA_PLATFORM_DENVER)
+    (void)language;
+    return kCatalog[index_of(id)].text;
+#else
     return kCatalog[index_of(id)].text[language_index(language)];
+#endif
 }
 
 const char *language_name(Language language)
@@ -120,7 +143,11 @@ const char *language_name(Language language)
 
 bool is_valid_language(uint8_t value)
 {
+#if defined(LYRA_PLATFORM_DENVER)
+    return value == static_cast<uint8_t>(Language::English);
+#else
     return value < static_cast<uint8_t>(Language::Count);
+#endif
 }
 
 Language current_language()
@@ -130,7 +157,7 @@ Language current_language()
 
 void set_language(Language language)
 {
-    if (static_cast<size_t>(language) < kLanguageCount) s_language = language;
+    if (is_valid_language(static_cast<uint8_t>(language))) s_language = language;
 }
 
 void format_text(StringId id, const char *value, char *output, size_t capacity)
@@ -186,7 +213,21 @@ void format_u64(StringId id, uint64_t value, char *output, size_t capacity)
 void format_float(StringId id, double value, char *output, size_t capacity)
 {
     if (!output || capacity == 0) return;
+#if defined(LYRA_PLATFORM_DENVER)
+    const uint64_t whole = static_cast<uint64_t>(value >= 0.0 ? value : 0.0);
+    const unsigned tenth = static_cast<unsigned>((value - static_cast<double>(whole)) * 10.0 + 0.05);
+    const char *format_str = tr(id);
+    const char *pct = std::strchr(format_str, '%');
+    const char *suffix = "";
+    if (pct) {
+        while (*pct && (*pct == '%' || *pct == '.' || (*pct >= '0' && *pct <= '9') ||
+                        *pct == 'f' || *pct == 'l' || *pct == 'u')) ++pct;
+        suffix = pct;
+    }
+    std::snprintf(output, capacity, "%u.%u%s", static_cast<unsigned>(whole), tenth % 10, suffix);
+#else
     std::snprintf(output, capacity, tr(id), value);
+#endif
     // The catalog controls the surrounding unit/order; apply the customary
     // decimal separator for locales that use a comma. These helpers are used
     // for sizes and storage values, so a full locale-sensitive printf runtime

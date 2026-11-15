@@ -21,7 +21,9 @@ extern const AccentPalette kAccentPalettes[] = {
 bool s_dark_mode = true;
 bool s_listening_hub = true;
 Theme s_theme = Theme::Standard;
+#if !defined(LYRA_PLATFORM_DENVER)
 bool s_neon_hud = false;
+#endif
 uint8_t s_accent_colour = 0;
 
 lv_color_t kBackground = lv_color_hex(0x080C12);
@@ -53,6 +55,11 @@ lv_obj_t *s_player_progress_bar = nullptr;
 lv_obj_t *s_player_progress_touch = nullptr;
 lv_obj_t *s_player_elapsed_label = nullptr;
 lv_obj_t *s_player_duration_label = nullptr;
+lv_obj_t *s_player_title_label = nullptr;
+lv_obj_t *s_player_artist_label = nullptr;
+lv_obj_t *s_player_album_label = nullptr;
+lv_obj_t *s_player_queue_position_label = nullptr;
+lv_obj_t *s_player_favorite_heart_icon = nullptr;
 lv_obj_t *s_scan_overlay = nullptr;
 lv_obj_t *s_scan_count_label = nullptr;
 lv_obj_t *s_scan_phase_label = nullptr;
@@ -92,6 +99,7 @@ int32_t s_player_progress_drag_value = 0;
 bool s_gapless = true;
 bool s_replay_gain = true;
 bool s_quick_seek = false;
+bool s_spectrum_enabled = false;
 uint8_t s_crossfade_seconds = 0;
 uint8_t s_brightness_percent = 72;
 DateFormat s_date_format = DateFormat::DayMonthYear;
@@ -136,7 +144,7 @@ char s_playlist_name[lyra::media::kMaxName] = "";
 char s_track_list_title[lyra::media::kMaxName] = "";
 char s_folder_path[lyra::media::kMaxPath] = "/sdcard";
 char s_playback_folder_path[lyra::media::kMaxPath] = "/sdcard";
-char s_folder_names[32][lyra::media::kMaxName]{};
+char s_folder_names[lyra::media::kTrackPageSize][lyra::media::kMaxName]{};
 size_t s_folder_count = 0;
 uint32_t s_seen_catalog_generation = 0;
 uint32_t s_seen_artwork_generation = 0;
@@ -144,7 +152,11 @@ uint32_t s_seen_duration_generation = 0;
 uint32_t s_seen_sorting_generation = 0;
 bool s_seen_scanning = false;
 uint32_t s_seen_search_generation = 0;
+#if defined(LYRA_PLATFORM_DENVER)
+NavigationState *s_navigation[kNavigationDepth]{};
+#else
 NavigationState s_navigation[kNavigationDepth]{};
+#endif
 size_t s_navigation_depth = 0;
 PlaybackScope s_playback_scope = PlaybackScope::Single;
 lyra::media::GroupKind s_playback_group_kind = lyra::media::GroupKind::Artist;
