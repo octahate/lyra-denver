@@ -66,3 +66,28 @@ The versions below are the versions locked in `dependencies.lock`:
   candidates with Jieba frequencies. Adapted dictionary data follows the
   license's ShareAlike condition. Keep its terms visible alongside the
   Apache-2.0 application source and other bundled component licenses.
+
+## Denver port additions (`denver_lyra_native/`)
+
+- **RealNetworks Helix Fixed-Point AAC Decoder** (`denver_lyra_native/helix_aac/`) —
+  Portions Copyright (c) 1995-2005 RealNetworks, Inc. (Jon Recker). Subject to the
+  RealNetworks Public Source License (RPSL) or RealNetworks Community Source License
+  (RCSL) as recorded in the source file headers. Embedded adaptation based on
+  <https://github.com/pschatzmann/arduino-libhelix>, with OpenRISC (`or1k`) fixed-point
+  optimizations (16-bit Q15 trig tables, 2-mul `MULSHIFT16`, inline `MADD64`).
+- **Apple Lossless (ALAC) format reference** (`denver_lyra_native/denver_alac.c`) —
+  Packet structure and adaptive predictor follow the Apple Lossless open-source
+  reference (<https://github.com/macosforge/alac>, Apache-2.0).
+- **Xiph.Org FLAC specification** (`denver_lyra_native/denver_flac.c`) —
+  Native decoder implemented from the public FLAC bitstream specification
+  (<https://xiph.org/flac/>).
+- **TJpgDec** (bundled via LVGL) — Tiny JPEG Decompressor by ChaN, used in
+  `denver_lyra_native/denver_artwork.cpp` for embedded ID3 album art decoding.
+- **Microsoft Fluent Emoji (3D PNGs)** (`denver_lyra_native/assets/`) —
+  Copyright (c) Microsoft Corporation, MIT License
+  (<https://github.com/microsoft/fluentui-emoji>). 44 glossy 3D charm assets are
+  used across the Pink Y2K theme icons, wallpapers, camera frames, and stickers.
+- **Google Fonts (`Audiowide`, `Varela Round`, `M PLUS Rounded 1c`)** —
+  SIL Open Font License 1.1 (<https://github.com/google/fonts>), used to render the
+  Pink Y2K theme typography. See `denver_lyra_native/assets/CREDITS.md` for full
+  per-asset theme attribution.
