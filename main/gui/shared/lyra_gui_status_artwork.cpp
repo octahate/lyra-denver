@@ -84,7 +84,11 @@ void make_artwork_placeholder(lv_obj_t *art, int width, int height)
     const int inset = std::max(2, size / 12);
 
     lv_color_t background = kArtworkSurface;
+#if defined(LYRA_PLATFORM_DENVER)
+    if (is_standard_theme()) background = lv_color_hex(s_dark_mode ? 0x1F1F2B : 0xFFD1E8);
+#else
     if (is_standard_theme()) background = lv_color_hex(s_dark_mode ? 0x111923 : 0xE9EDF2);
+#endif
     else if (is_cute_theme()) background = lv_color_hex(0xF9E7F4);
     else if (is_zeno_theme()) background = lv_color_hex(0x170F1A);
     else if (is_aura_theme()) background = lv_color_hex(0xE1F4FF);
@@ -263,8 +267,11 @@ lv_obj_t *make_header(const char *title, View back, bool show_back, const char *
         (s_view == View::LibrarySongs || s_view == View::LibraryAlbums ||
          s_view == View::AlbumDetail || s_view == View::ArtistDetail ||
          s_view == View::TrackList || s_view == View::Folders ||
-         s_view == View::FolderDetail || s_view == View::FolderPlaylist ||
-         s_view == View::PlaylistDetail);
+         s_view == View::FolderDetail || s_view == View::FolderPlaylist
+#if !defined(LYRA_PLATFORM_DENVER)
+         || s_view == View::PlaylistDetail
+#endif
+        );
     lv_obj_t *header = make_box(s_screen, 0, kStatusHeight, kScreenWidth, 44, kBackground);
     lv_obj_t *divider = make_box(header, 8, 43, 304, 1, s_neon_hud ? kAccent : kDivider);
     (void)divider;
@@ -341,6 +348,31 @@ bool close_notice()
 {
     if (!notice_overlay) return false;
     lv_obj_delete(notice_overlay);
+    return true;
+}
+
+bool has_notice_overlay()
+{
+    return notice_overlay != nullptr;
+}
+
+void register_confirm_overlay(lv_obj_t *overlay)
+{
+    if (!overlay) return;
+    s_confirm_overlay = overlay;
+    lv_obj_add_event_cb(overlay, [](lv_event_t *event) {
+        if (lv_event_get_target_obj(event) == s_confirm_overlay) {
+            s_confirm_overlay = nullptr;
+        }
+    }, LV_EVENT_DELETE, nullptr);
+}
+
+bool close_confirm_overlay()
+{
+    if (!s_confirm_overlay) return false;
+    lv_obj_t *overlay = s_confirm_overlay;
+    s_confirm_overlay = nullptr;
+    lv_obj_delete(overlay);
     return true;
 }
 

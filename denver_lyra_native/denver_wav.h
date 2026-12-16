@@ -7,11 +7,12 @@ extern "C" {
 #endif
 
 // Indexed by uncompressed PCM, FLAC, and ALAC respectively.
-extern volatile uint32_t denver_pcm_failures[3];
+extern volatile uint32_t denver_pcm_failures[4];
 uint32_t denver_pcm_missed_reloads(unsigned format);
 extern volatile uint32_t denver_flac_slots;
 extern volatile uint32_t denver_flac_max_fill_ms;
 extern volatile uint32_t denver_alac_slots, denver_alac_block_bytes, denver_alac_max_fill_ms;
+extern volatile uint32_t denver_aac_slots, denver_aac_block_bytes, denver_aac_max_fill_ms;
 extern volatile uint32_t denver_pcm_ram_silence_runs;
 extern volatile uint32_t denver_pcm_batch_reads;
 

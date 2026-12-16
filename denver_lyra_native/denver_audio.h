@@ -38,6 +38,7 @@ extern unsigned denver_debug_flags;
 unsigned denver_set_debug_flags(unsigned flags);
 void denver_audio_trace_refill(uint32_t started);
 unsigned denver_dac_gain(uint8_t volume);
+void denver_dac_ramp(unsigned target_gain);
 
 // Use a path on Denver's physical SD card and Lyra's effective volume.
 bool denver_mp3_start(const char *path, uint8_t volume_percent);

@@ -14,6 +14,8 @@ struct denver_directory {
 
 struct denver_dir_entry {
     uint32_t size;
+    uint16_t date;
+    uint16_t time;
     uint8_t attributes;
     char short_name[13];
     // Stock FatFs emits its OEM encoding. Use the short name to open the file.

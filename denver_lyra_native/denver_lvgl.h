@@ -33,6 +33,9 @@ void denver_lvgl_abandon();
 void denver_lvgl_enable_manual_input();
 void denver_lvgl_service();
 void denver_lvgl_dispatch_swipe();
+void denver_lvgl_wake();
+void denver_lvgl_set_blanked(bool blanked);
+void denver_lvgl_request_exit();
 
 // Call from the Lyra event loop. True means stop services and return from the
 // game callback so Denver's stock launcher restores its main menu.

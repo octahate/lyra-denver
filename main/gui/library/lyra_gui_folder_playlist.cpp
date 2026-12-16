@@ -37,9 +37,16 @@ void render_folder_playlist()
         indices, lyra::media::kMaxTracks, &count);
     if (result != ESP_OK || !count) {
         free_queue_indices(indices);
+#if defined(LYRA_PLATFORM_DENVER)
+        const char *msg = result == ESP_OK ? tr(lyra::i18n::StringId::PlaylistNoPlayableFiles) :
+            result == ESP_ERR_INVALID_SIZE ? "Playlist exceeds 2,048 songs" :
+                                             tr(lyra::i18n::StringId::FileReadFailed);
+        make_label(list, msg, kTextMuted);
+#else
         make_label(list, tr(result == ESP_OK ? lyra::i18n::StringId::PlaylistNoPlayableFiles :
             result == ESP_ERR_INVALID_SIZE ? lyra::i18n::StringId::PlaylistTooManyFiles :
                                             lyra::i18n::StringId::FileReadFailed), kTextMuted);
+#endif
         return;
     }
     // The list owns its temporary path IDs. Playback makes its own editable

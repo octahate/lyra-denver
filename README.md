@@ -6,12 +6,17 @@ An unofficial port of [Lyra OS](https://github.com/coderkei/lyra-firmware) to th
 
 [Denver KMP-284RO product page](https://denver.eu/audio/portable-audio/portable-audio-players/denver-kmp-284ro-rose-id4962) · Photo by Denver
 
-## What the port does
+## What the port does (LY39 — Pink Y2K Edition)
 
-- Adapts Lyra’s 320 × 480 interface to the 240 × 320 Denver display. Touch handles navigation and the side rockers control volume. The UI uses the Denver’s native display buffers.
-- Plays files directly from microSD through the speaker or headphone jack. The port uses Denver’s MP3 decoder and adds PCM WAV, AIFF, compatible AIFC, FLAC and 16-bit ALAC support within the hardware’s format limits. AAC in M4A is unsupported.
-- Indexes and searches the library, shows readable filenames, and stores library, queue and player settings on the card. Also supports playlist files, album artwork and timed LRC lyrics.
-- LY35 adds automatic USB Mass Storage selection, a ten-second backlight timeout for the USB and charging screens, and a battery-level icon. These latest USB changes passed offline checks and still need a physical connection and wall-charger test.
+- Adapts Lyra’s 320 × 480 interface to the 240 × 320 Denver display with a custom **Pink Y2K glossy charm** aesthetic across the entire OS (custom launcher icons, splash backgrounds, game sprites, anti-aliased fonts, and softer touch sound). Touch handles navigation, side rockers control volume (short press) and next/previous track (long press), short-press power toggles the screen while music keeps playing, and long-press power shuts down cleanly.
+- Plays files directly from microSD through the speaker or headphone jack:
+  - **MP3** (stock hardware decoder)
+  - **AAC-LC** (`.aac` ADTS and `.m4a` MP4 containers — custom Q15/2-mul Helix AAC capsule in SPI flash)
+  - **FLAC** (16-bit & 24-bit)
+  - **ALAC** (16-bit Apple Lossless `.m4a`)
+  - **WAV / AIFF / AIFC** (uncompressed PCM)
+- Banked on-SD library database supporting up to **2,048 indexed tracks** with automatic startup SD directory fingerprinting (detects added, removed, or modified music automatically on boot), automatic hidden `LYRA/` state folder creation on fresh SD cards, playlist editing/reordering, search, embedded ID3 cover art, timed LRC / embedded lyrics, and an SPI-flash Unicode font covering Latin, Cyrillic, Greek, CJK, Kana, Hangul, Arabic, and Hebrew.
+- Includes auto screen-off while audio keeps playing (20 s playing / 30 s idle), lazy boot queue restore, DMA-safe 64-byte-aligned SPI/SD capsule & buffer loaders, and automatic USB Mass Storage / charging screen handling.
 
 Development began with a USB display and input relay, then moved to running the native app in RAM before wiring it into the stock launcher. The native build and the USB experiments are both in this repo.
 

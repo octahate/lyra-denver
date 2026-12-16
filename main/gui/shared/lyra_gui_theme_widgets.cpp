@@ -92,6 +92,22 @@ void apply_theme_palette()
         kArtworkSurface = lv_color_hex(0xEFE6FA);
         kDangerSurface = lv_color_hex(0xFFE1EA);
     } else if (s_dark_mode) {
+#if defined(LYRA_PLATFORM_DENVER)
+        kBackground = lv_color_hex(0x0E0E14);
+        kSurface = lv_color_hex(0x191922);
+        kSurfaceRaised = lv_color_hex(0x252532);
+        kAccent = lv_color_hex(accent.dark_rgb);
+        kAccentDark = lv_color_hex(accent.dark_pressed_rgb);
+        kAccentSurface = lv_color_hex(accent.dark_surface_rgb);
+        kTextPrimary = lv_color_hex(0xFFF5FA);
+        kTextSecondary = lv_color_hex(0xE0D4DC);
+        kTextMuted = lv_color_hex(0x9E909C);
+        kDivider = lv_color_hex(0x38384A);
+        kNavSurface = lv_color_hex(0x14141C);
+        kKeyboardSurface = lv_color_hex(0x0B0B10);
+        kArtworkSurface = lv_color_hex(0x1F1F2B);
+        kDangerSurface = lv_color_hex(0x3F1424);
+#else
         kBackground = lv_color_hex(0x080C12);
         kSurface = lv_color_hex(0x101720);
         kSurfaceRaised = lv_color_hex(0x18212D);
@@ -106,7 +122,24 @@ void apply_theme_palette()
         kKeyboardSurface = lv_color_hex(0x05080D);
         kArtworkSurface = lv_color_hex(0x142131);
         kDangerSurface = lv_color_hex(0x3F1118);
+#endif
     } else {
+#if defined(LYRA_PLATFORM_DENVER)
+        kBackground = lv_color_hex(0xFFD9EC);
+        kSurface = lv_color_hex(0xFFF7FB);
+        kSurfaceRaised = lv_color_hex(0xFFC2E2);
+        kAccent = lv_color_hex(accent.light_rgb);
+        kAccentDark = lv_color_hex(accent.light_pressed_rgb);
+        kAccentSurface = lv_color_hex(accent.light_surface_rgb);
+        kTextPrimary = lv_color_hex(0x5C0F3B);
+        kTextSecondary = lv_color_hex(0x8C2A62);
+        kTextMuted = lv_color_hex(0xB35A8C);
+        kDivider = lv_color_hex(0xF08FC0);
+        kNavSurface = lv_color_hex(0xFFE8F4);
+        kKeyboardSurface = lv_color_hex(0xFFCCE6);
+        kArtworkSurface = lv_color_hex(0xFFD1E8);
+        kDangerSurface = lv_color_hex(0xFFCCE0);
+#else
         kBackground = lv_color_hex(0xF8FAFC);
         kSurface = lv_color_hex(0xFFFFFF);
         kSurfaceRaised = lv_color_hex(0xF1F5F9);
@@ -121,6 +154,7 @@ void apply_theme_palette()
         kKeyboardSurface = lv_color_hex(0xE2E8F0);
         kArtworkSurface = lv_color_hex(0xE2E8F0);
         kDangerSurface = lv_color_hex(0xFEE2E2);
+#endif
     }
 }
 
@@ -522,8 +556,14 @@ void make_marquee(lv_obj_t *label, int width)
         lv_anim_set_delay(&s_marquee_animation, 2000);
         // Circular mode continues in the reading direction; the repeat delay
         // gives the text a moment at its starting edge before the next loop.
+#if defined(LYRA_PLATFORM_DENVER)
+        lv_anim_set_repeat_delay(&s_marquee_animation, 3500);
+        // Scroll twice so long titles are readable, then stop burning LCD/CPU power.
+        lv_anim_set_repeat_count(&s_marquee_animation, 2);
+#else
         lv_anim_set_repeat_delay(&s_marquee_animation, 1500);
         lv_anim_set_repeat_count(&s_marquee_animation, LV_ANIM_REPEAT_INFINITE);
+#endif
         lv_style_init(&s_marquee_style);
         lv_style_set_anim(&s_marquee_style, &s_marquee_animation);
         s_marquee_style_ready = true;
@@ -607,6 +647,9 @@ lv_obj_t *make_scroll_body(int top)
 {
     lv_obj_t *body = make_box(s_screen, 0, top, kScreenWidth, content_height(top), kBackground);
     configure_cover_aware_scroll(body);
+#if defined(LYRA_PLATFORM_DENVER)
+    lv_obj_set_style_pad_bottom(body, 8, 0);
+#endif
     s_scroll_body = body;
     return body;
 }
@@ -691,17 +734,18 @@ View back_view(View view)
         case View::FolderPlaylist:
         case View::FolderDetail: return View::Folders;
         case View::FileViewer:
-#if defined(LYRA_PLATFORM_DENVER)
-            return View::Apps;
-#else
             return file_viewer_back_view();
-#endif
         case View::Calculator:
         case View::Calendar:
         case View::Stopwatch:
         case View::Timer:
-        case View::Photos:
-        case View::Ebook: return View::Apps;
+        case View::Photos: return View::Apps;
+        case View::Ebook:
+#if defined(LYRA_PLATFORM_DENVER)
+            return View::Menu;
+#else
+            return View::Apps;
+#endif
         case View::PlaylistDetail: return View::Playlists;
         case View::PlaylistCreate: return View::Playlists;
         case View::PlaylistAdd: return View::PlaylistDetail;
@@ -731,7 +775,7 @@ View back_view(View view)
 #endif
         case View::About: return View::Settings;
         case View::DebugMenu: return View::About;
-        case View::Licenses: return View::Settings;
+        case View::Licenses: return View::About;
         case View::PageJump: return View::Menu;
         case View::DatabaseStorage: return View::SystemSettings;
         case View::EqualizerPresets: return View::Equalizer;

@@ -75,6 +75,18 @@ void toggle_queue_edit_mode_cb(lv_event_t *)
 
 void make_queue_edit_mode_toggle(lv_obj_t *header)
 {
+#if defined(LYRA_PLATFORM_DENVER)
+    lv_obj_t *button = make_button(header, 274, 4, 40, 36, kBackground, 5);
+    lv_obj_t *icon = make_label(button, LV_SYMBOL_TRASH, kTextSecondary);
+    lv_obj_center(icon);
+    lv_obj_add_event_cb(button, [](lv_event_t *event) {
+        lv_event_stop_bubbling(event);
+        if (s_has_active_queue && playback_queue_count() > 0) {
+            clear_active_queue();
+            render(View::Queue);
+        }
+    }, LV_EVENT_CLICKED, nullptr);
+#else
     lv_obj_t *button = make_button(header, 274, 4, 40, 36,
         s_queue_edit_mode ? kAccentDark : kBackground, 5);
     lv_obj_t *icon = make_label(button,
@@ -85,6 +97,7 @@ void make_queue_edit_mode_toggle(lv_obj_t *header)
         lv_event_stop_bubbling(event);
         toggle_queue_edit_mode_cb(event);
     }, LV_EVENT_CLICKED, nullptr);
+#endif
 }
 
 void save_queue_as_playlist_cb(lv_event_t *)
@@ -198,7 +211,11 @@ constexpr MenuEntry kListeningDestinations[] = {
     {lyra::i18n::StringId::MusicLibrary, View::Library, LV_SYMBOL_AUDIO},
     {lyra::i18n::StringId::Search, View::Search, LV_SYMBOL_EYE_OPEN},
     {lyra::i18n::StringId::Queue, View::Queue, LV_SYMBOL_LIST},
+#if defined(LYRA_PLATFORM_DENVER)
+    {lyra::i18n::StringId::Ebook, View::Ebook, LV_SYMBOL_EDIT},
+#else
     {lyra::i18n::StringId::Apps, View::Apps, LV_SYMBOL_HOME},
+#endif
 };
 
 #if defined(LYRA_PLATFORM_DENVER)
@@ -215,7 +232,7 @@ constexpr MenuEntry kClassicDestinations[] = {
     {lyra::i18n::StringId::Queue, View::Queue, LV_SYMBOL_LIST},
     {lyra::i18n::StringId::Playlists, View::Playlists, LV_SYMBOL_FILE},
     {lyra::i18n::StringId::Search, View::Search, LV_SYMBOL_EYE_OPEN},
-    {lyra::i18n::StringId::Apps, View::Apps, LV_SYMBOL_HOME},
+    {lyra::i18n::StringId::Ebook, View::Ebook, LV_SYMBOL_EDIT},
     {lyra::i18n::StringId::Settings, View::Settings, LV_SYMBOL_SETTINGS},
 };
 #else

@@ -104,19 +104,63 @@ SortSetting sort_setting(SortSection) { return {}; }
 esp_err_t set_sort_setting(SortSection, SortField, SortDirection) { return ESP_OK; }
 }  // namespace lyra::media
 
+namespace lyra::gui::internal {
+extern bool s_show_nav;
+extern bool s_denver_cover_enabled;
+}
+
 namespace lyra::gui_settings {
-void load(Values *values, size_t, uint8_t preset_count)
+namespace {
+constexpr uint16_t kBitGapless = 1u << 0;
+constexpr uint16_t kBitReplayGain = 1u << 1;
+constexpr uint16_t kBitQuickSeek = 1u << 2;
+constexpr uint16_t kBitDarkMode = 1u << 3;
+constexpr uint16_t kBitListeningHub = 1u << 4;
+constexpr uint16_t kBitShowNav = 1u << 5;
+constexpr uint16_t kBitCoverEnabled = 1u << 6;
+constexpr uint16_t kAccentShift = 8u;
+constexpr uint16_t kAccentMask = 0x0Fu;
+}
+
+void load(Values *values, size_t accent_count, uint8_t preset_count)
 {
     // Denver enters the music interface directly from the stock game menu.
     if (!values)
         return;
     values->setup_complete = true;
     denver_state_load_equalizer(values->equalizer_preset, values->equalizer_custom_bands, preset_count);
+    uint16_t bits = 0;
+    if (denver_state_load_gui(bits)) {
+        values->gapless = (bits & kBitGapless) != 0;
+        values->replay_gain = (bits & kBitReplayGain) != 0;
+        values->quick_seek = (bits & kBitQuickSeek) != 0;
+        values->dark_mode = (bits & kBitDarkMode) != 0;
+        values->listening_hub = (bits & kBitListeningHub) != 0;
+        // Denver relies on the bottom transport dock for Play/Pause and Next/Prev.
+        lyra::gui::internal::s_show_nav = true;
+        lyra::gui::internal::s_denver_cover_enabled = (bits & kBitCoverEnabled) != 0;
+        const uint8_t accent = static_cast<uint8_t>((bits >> kAccentShift) & kAccentMask);
+        if (accent_count && accent < accent_count)
+            values->accent_colour = accent;
+    }
 }
 
 esp_err_t save(const Values &values)
 {
-    denver_state_save_equalizer(values.equalizer_preset, values.equalizer_custom_bands);
+    uint16_t bits = 0;
+    if (values.gapless) bits |= kBitGapless;
+    if (values.replay_gain) bits |= kBitReplayGain;
+    if (values.quick_seek) bits |= kBitQuickSeek;
+    if (values.dark_mode) bits |= kBitDarkMode;
+    if (values.listening_hub) bits |= kBitListeningHub;
+    if (lyra::gui::internal::s_show_nav) bits |= kBitShowNav;
+    if (lyra::gui::internal::s_denver_cover_enabled) bits |= kBitCoverEnabled;
+    bits |= static_cast<uint16_t>((values.accent_colour & kAccentMask) << kAccentShift);
+    denver_state_save_gui(bits);
+    const auto status = lyra::audio::status();
+    if (!status.playing || status.paused) {
+        return denver_state_flush();
+    }
     return ESP_OK;
 }
 }  // namespace lyra::gui_settings

@@ -15,17 +15,41 @@ extern const AccentPalette kAccentPalettes[] = {
     {0xFBBF24, 0xB45309, 0x493512, 0xD97706, 0xB45309, 0xFEF3C7}, // Amber
     {0xFB923C, 0xC2410C, 0x492812, 0xEA580C, 0xC2410C, 0xFFEDD5}, // Orange
     {0xF87171, 0xB91C1C, 0x4A2026, 0xDC2626, 0xB91C1C, 0xFEE2E2}, // Red
-    {0xF472B6, 0xBE185D, 0x4A1D3B, 0xDB2777, 0xBE185D, 0xFCE7F3}, // Pink
+    {0xFF78C4, 0xE6328A, 0x3D1C30, 0xFF3D9A, 0xD81B78, 0xFFC7E4}, // Pink
 };
 
+#if defined(LYRA_PLATFORM_DENVER)
+bool s_dark_mode = false;
+#else
 bool s_dark_mode = true;
+#endif
 bool s_listening_hub = true;
 Theme s_theme = Theme::Standard;
 #if !defined(LYRA_PLATFORM_DENVER)
 bool s_neon_hud = false;
 #endif
+#if defined(LYRA_PLATFORM_DENVER)
+uint8_t s_accent_colour = 1;
+#else
 uint8_t s_accent_colour = 0;
+#endif
 
+#if defined(LYRA_PLATFORM_DENVER)
+lv_color_t kBackground = lv_color_hex(0xFFD9EC);
+lv_color_t kSurface = lv_color_hex(0xFFF7FB);
+lv_color_t kSurfaceRaised = lv_color_hex(0xFFC2E2);
+lv_color_t kAccent = lv_color_hex(0xFF3D9A);
+lv_color_t kAccentDark = lv_color_hex(0xD81B78);
+lv_color_t kAccentSurface = lv_color_hex(0xFFC7E4);
+lv_color_t kTextPrimary = lv_color_hex(0x5C0F3B);
+lv_color_t kTextSecondary = lv_color_hex(0x8C2A62);
+lv_color_t kTextMuted = lv_color_hex(0xB35A8C);
+lv_color_t kDivider = lv_color_hex(0xF08FC0);
+lv_color_t kNavSurface = lv_color_hex(0xFFE8F4);
+lv_color_t kKeyboardSurface = lv_color_hex(0xFFCCE6);
+lv_color_t kArtworkSurface = lv_color_hex(0xFFD1E8);
+lv_color_t kDangerSurface = lv_color_hex(0xFFCCE0);
+#else
 lv_color_t kBackground = lv_color_hex(0x080C12);
 lv_color_t kSurface = lv_color_hex(0x101720);
 lv_color_t kSurfaceRaised = lv_color_hex(0x18212D);
@@ -40,6 +64,7 @@ lv_color_t kNavSurface = lv_color_hex(0x0B111A);
 lv_color_t kKeyboardSurface = lv_color_hex(0x05080D);
 lv_color_t kArtworkSurface = lv_color_hex(0x142131);
 lv_color_t kDangerSurface = lv_color_hex(0x3F1118);
+#endif
 extern const lv_color_t kOverlay = lv_color_hex(0x000000);
 extern const lv_color_t kTextOnAccent = lv_color_hex(0xFFFFFF);
 
@@ -66,6 +91,7 @@ lv_obj_t *s_scan_phase_label = nullptr;
 lv_obj_t *s_sort_overlay = nullptr;
 lv_obj_t *s_sort_progress_label = nullptr;
 lv_obj_t *s_playlist_picker = nullptr;
+lv_obj_t *s_confirm_overlay = nullptr;
 lv_obj_t *s_queue_add_popup = nullptr;
 lv_obj_t *s_volume_popup = nullptr;
 lv_obj_t *s_status_volume_label = nullptr;
@@ -90,7 +116,11 @@ size_t s_list_page = 0;
 size_t s_list_page_count = 0;
 bool s_shuffle = false;
 RepeatMode s_repeat_mode = RepeatMode::Off;
+#if defined(LYRA_PLATFORM_DENVER)
+uint16_t *s_shuffle_order = nullptr;
+#else
 uint32_t *s_shuffle_order = nullptr;
+#endif
 size_t s_shuffle_count = 0;
 size_t s_shuffle_cursor = 0;
 bool s_audio_eof_seen = false;
@@ -133,6 +163,9 @@ bool s_queue_edit_mode = false;
 // The JC3248W535EN dev kit has no Lyra hardware key matrix, so keep the
 // simulator-equivalent touch dock available from first boot.
 bool s_show_nav = true;
+#if defined(LYRA_PLATFORM_DENVER)
+bool s_launched_in_ebook = false;
+#endif
 bool s_setup_pending = false;
 bool s_setup_scan_active = false;
 char s_search_query[48] = "";
@@ -164,7 +197,10 @@ size_t s_playback_group = 0;
 size_t s_playback_playlist = 0;
 lyra::media::SmartPlaylistKind s_playback_smart_playlist =
     lyra::media::SmartPlaylistKind::RecentlyAdded;
-size_t *s_saved_queue = nullptr;
+#if defined(LYRA_PLATFORM_DENVER)
+size_t s_saved_queue_capacity = 0;
+#endif
+SavedQueueIndex *s_saved_queue = nullptr;
 size_t s_saved_queue_count = 0;
 bool s_saved_queue_pending = false;
 uint32_t s_saved_playback_position_ms = 0;

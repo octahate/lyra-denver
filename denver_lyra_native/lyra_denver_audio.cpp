@@ -72,7 +72,7 @@ esp_err_t init()
     if (!current.initialized) {
         current = {};
         current.initialized = true;
-        current.volume_percent = 15; // safe comfortable starting level on Denver DAC
+        current.volume_percent = 20; // safe comfortable starting level on Denver DAC
         denver_state_load_volume(current.volume_percent, limit);
         current.playback_speed_permille = kDefaultPlaybackSpeedPermille;
     }
@@ -104,14 +104,19 @@ esp_err_t play_from_position(const char *path, uint32_t position_ms, bool paused
     const char *relative = requested + sizeof(prefix) - 1;
     while (*relative == '/')
         ++relative;
+    const char *base = strrchr(relative, '/');
+    denver_log_event("PLAY_PRE", base ? base + 1 : relative, false);
     uint32_t duration = 0;
     if (!(wav ? denver_wav_start(relative, position_ms, output_volume(), &duration, paused)
-              : denver_mp3_start(relative, output_volume()))) {
+              : denver_mp3_start(relative, paused ? 0 : output_volume()))) {
         current.last_error = ESP_FAIL;
+        denver_log_event("PLAY_ERR", base ? base + 1 : relative, true);
         return ESP_FAIL;
     }
     memcpy(current.path, requested, size + 1);
     current.playing = true;
+    current.paused = paused;
+    denver_log_event("PLAY_OK", wav ? "pcm" : "mp3", false);
     wav_playback = wav;
     current.sample_rate = wav ? denver_wav_sample_rate() : denver_mp3_sample_rate();
     current.channels = 1;
@@ -295,7 +300,7 @@ void poll_denver(bool drawing)
     if (!current.playing || current.paused ||
         (drawing && (denver_debug_flags & DENVER_DEBUG_NO_DRAW_REFILL)))
         return;
-    if (!drawing) update_position();
+    update_position();
     if (!current.duration_ms && !wav_playback) {
         current.duration_ms = denver_mp3_duration_ms();
     }
@@ -303,7 +308,6 @@ void poll_denver(bool drawing)
         (drawing ? denver_wav_service_during_draw() : denver_wav_service()) :
         (drawing ? denver_mp3_service_during_draw() : denver_mp3_service());
     if (!active) {
-        if (drawing) update_position();
         current.playing = false;
         current.eof = true;
     }

@@ -12,6 +12,8 @@ enum {
     FAT_DIR_OPEN = 0x02074658,
     FAT_DIR_CLOSE = 0x02074748,
     FAT_DIR_READ = 0x02074784,
+    FAT_MKDIR = 0x02074e04,
+    FAT_CHMOD = 0x020751a0,
     FAT_OEM_TO_UNICODE = 0x02075fe8,
     SD_SECTOR_READ = 0x02049550,
     SD_CONTROLLER_STATE = 0x0209ec20,
@@ -49,13 +51,22 @@ int denver_sd_stock_clock_divider(void)
     return denver_sd_controller_ready() ? configured_clock_divider() : -1;
 }
 
+#if !defined(DENVER_CODEC_CAPSULE)
+// Shared isolated 64-byte-aligned 512-byte sector buffer for physical card probe
+// and DMA-safe bouncing of unaligned/partial-cache-line SD reads.
+static _Alignas(64) uint8_t sd_sector_buf[512];
+#endif
+
 bool denver_sd_probe_card(void)
 {
     // Bypass FatFs's cache to check that the physical card still responds.
     // Use the same aligned, read-only sector operation as the USB SD probe.
-    static _Alignas(64) uint8_t sector[512];
+#if !defined(DENVER_CODEC_CAPSULE)
     return denver_sd_controller_ready() &&
-           ((int (*)(void *, uint32_t, uint32_t))(uintptr_t)SD_SECTOR_READ)(sector, 0, 1) == 0;
+           ((int (*)(void *, uint32_t, uint32_t))(uintptr_t)SD_SECTOR_READ)(sd_sector_buf, 0, 1) == 0;
+#else
+    return false;
+#endif
 }
 
 int denver_sd_slow_clock_begin(unsigned factor)
@@ -107,18 +118,50 @@ int denver_sd_open(const char *path)
     return ((int (*)(const char *, unsigned))(uintptr_t)SD_OPEN)(path, 1);
 }
 
+static bool root_file_exists(const char *name)
+{
+    const int fd = ((int (*)(const char *, unsigned))(uintptr_t)SD_OPEN)(name, 1);
+    if (fd >= 0 && fd <= 3) {
+        denver_sd_close(fd);
+        return true;
+    }
+    return false;
+}
+
+static bool has_legacy_root_state(void)
+{
+    return root_file_exists("LYRADB0.DAT") ||
+           root_file_exists("LYRADB1.DAT") ||
+           root_file_exists("LYRAOPT0.DAT");
+}
+
 static int open_metadata(const char *name, unsigned mode)
 {
-    static int in_folder = -1;
-    if (in_folder < 0) {
-        struct denver_directory directory;
-        in_folder = denver_directory_open(&directory, "LYRA") == 0;
-        if (in_folder) denver_directory_close(&directory);
-    }
     char path[sizeof("LYRA/XXXXXXXX.XXX")] = "LYRA/";
     if (strlen(name) >= sizeof(path) - 5) return -1;
     strcpy(path + 5, name);
-    return ((int (*)(const char *, unsigned))(uintptr_t)SD_OPEN)(in_folder ? path : name, mode);
+
+    struct denver_directory directory;
+    int in_folder = denver_directory_open(&directory, "LYRA") == 0;
+    if (in_folder) {
+        denver_directory_close(&directory);
+    } else if (mode == 6 && !has_legacy_root_state()) {
+        // Auto-create hidden LYRA/ state directory only on fresh SD cards (no legacy
+        // root DB/options) when creating a new state file.
+        if (((int (*)(const char *))(uintptr_t)FAT_MKDIR)("LYRA") == 0) {
+            ((int (*)(const char *, uint8_t, uint8_t))(uintptr_t)FAT_CHMOD)("LYRA", 0x02u, 0x02u);
+            in_folder = denver_directory_open(&directory, "LYRA") == 0;
+            if (in_folder) denver_directory_close(&directory);
+        }
+    }
+
+    if (in_folder) {
+        const int fd = ((int (*)(const char *, unsigned))(uintptr_t)SD_OPEN)(path, mode);
+        if ((fd >= 0 && fd <= 3) || mode == 6) return fd;
+        // For FA_READ (1) and FA_OPEN_EXISTING (2), fall back to SD root so
+        // user-placed LYRATIME.DAT / LYRADEBUG.TXT and legacy root files still open.
+    }
+    return ((int (*)(const char *, unsigned))(uintptr_t)SD_OPEN)(name, mode);
 }
 
 int denver_sd_open_metadata(const char *name)
@@ -139,6 +182,27 @@ int denver_sd_write(int file, const void *buffer, uint32_t length)
 
 int denver_sd_read(int file, void *buffer, uint32_t length)
 {
+#if !defined(DENVER_CODEC_CAPSULE)
+    // Stock SD_READ uses DMA + 64-byte D-cache invalidation for >=512-byte reads.
+    // Bounce unaligned or non-cache-line-multiple reads through an isolated aligned
+    // buffer so DMA invalidation can never clobber adjacent stack or heap metadata.
+    if (length >= 512u && (((uintptr_t)buffer & 63u) != 0u || (length & 63u) != 0u)) {
+        uint8_t *dst = (uint8_t *)buffer;
+        uint32_t done = 0;
+        while (done < length) {
+            const uint32_t left = length - done;
+            const uint32_t chunk = left > sizeof(sd_sector_buf) ? sizeof(sd_sector_buf) : left;
+            const int got = ((int (*)(int, void *, uint32_t))(uintptr_t)SD_READ)(file, sd_sector_buf, chunk);
+            if (got < 0) return done ? (int)done : got;
+            if (got > 0) {
+                memcpy(dst + done, sd_sector_buf, (uint32_t)got);
+                done += (uint32_t)got;
+            }
+            if ((uint32_t)got < chunk) break;
+        }
+        return (int)done;
+    }
+#endif
     return ((int (*)(int, void *, uint32_t))(uintptr_t)SD_READ)(file, buffer, length);
 }
 
@@ -169,6 +233,7 @@ int denver_directory_close(struct denver_directory *directory)
 
 static void copy_name(char *output, const char *source, unsigned size)
 {
+    if (!size) return;
     unsigned i = 0;
     while (i + 1 < size && source[i]) {
         output[i] = source[i];
@@ -190,6 +255,8 @@ int denver_directory_next(struct denver_directory *directory, struct denver_dir_
         return 0;
 
     entry->size = info.size;
+    entry->date = info.date;
+    entry->time = info.time;
     entry->attributes = info.attributes;
     copy_name(entry->short_name, info.short_name[0] ? info.short_name : info.name, sizeof(entry->short_name));
     copy_name(entry->name, info.name[0] ? info.name : info.short_name, sizeof(entry->name));
@@ -198,6 +265,7 @@ int denver_directory_next(struct denver_directory *directory, struct denver_dir_
 
 void denver_directory_display_name(const struct denver_dir_entry *entry, char *output, unsigned capacity)
 {
+    if (!capacity) return;
     const unsigned char *source = (const unsigned char *)entry->name;
     unsigned used = 0;
     while (*source && used + 1 < capacity) {

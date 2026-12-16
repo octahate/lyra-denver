@@ -202,8 +202,8 @@ size_t *allocate_queue_indices(size_t capacity)
 {
     const size_t bytes = capacity * sizeof(size_t);
 #if defined(LYRA_PLATFORM_DENVER)
-    // Leave the stock heap available for the decoder and its DMA buffers.
-    return static_cast<size_t *>(lv_malloc(bytes));
+    // Use the main SDRAM heap so large queues never exhaust LVGL's 48 KiB widget pool.
+    return static_cast<size_t *>(std::malloc(bytes));
 #else
     auto *indices = static_cast<size_t *>(heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
     if (!indices) {
@@ -216,7 +216,7 @@ size_t *allocate_queue_indices(size_t capacity)
 void free_queue_indices(size_t *indices)
 {
 #if defined(LYRA_PLATFORM_DENVER)
-    lv_free(indices);
+    std::free(indices);
 #else
     heap_caps_free(indices);
 #endif
@@ -224,9 +224,53 @@ void free_queue_indices(size_t *indices)
 
 void clear_saved_queue()
 {
+#if defined(LYRA_PLATFORM_DENVER)
+    std::free(s_saved_queue);
+    s_saved_queue_capacity = 0;
+#else
     free_queue_indices(s_saved_queue);
+#endif
     s_saved_queue = nullptr;
     s_saved_queue_count = 0;
+}
+
+#if defined(LYRA_PLATFORM_DENVER)
+static bool ensure_saved_queue_capacity(size_t needed)
+{
+    if (needed <= s_saved_queue_capacity) return true;
+    auto *grown = static_cast<uint16_t *>(std::malloc(needed * sizeof(uint16_t)));
+    if (!grown) return false;
+    if (s_saved_queue && s_saved_queue_count) {
+        std::memcpy(grown, s_saved_queue, s_saved_queue_count * sizeof(uint16_t));
+    }
+    std::free(s_saved_queue);
+    s_saved_queue = grown;
+    s_saved_queue_capacity = needed;
+    return true;
+}
+#endif
+
+bool assign_saved_queue(const size_t *indices, size_t count)
+{
+    if (!indices || !count || count > lyra::media::kMaxTracks) return false;
+#if defined(LYRA_PLATFORM_DENVER)
+    auto *compact = static_cast<uint16_t *>(std::malloc(count * sizeof(uint16_t)));
+    if (!compact) return false;
+    for (size_t i = 0; i < count; ++i) compact[i] = static_cast<uint16_t>(indices[i]);
+    clear_saved_queue();
+    s_saved_queue = compact;
+    s_saved_queue_count = count;
+    s_saved_queue_capacity = count;
+    return true;
+#else
+    auto *queue = allocate_queue_indices();
+    if (!queue) return false;
+    std::memcpy(queue, indices, count * sizeof(size_t));
+    clear_saved_queue();
+    s_saved_queue = queue;
+    s_saved_queue_count = count;
+    return true;
+#endif
 }
 
 void discard_pending_saved_queue()
@@ -261,8 +305,9 @@ bool restore_saved_queue_if_pending()
         free_queue_indices(queue);
         return false;
     }
-    s_saved_queue = queue;
-    s_saved_queue_count = count;
+    const bool assigned = assign_saved_queue(queue, count);
+    free_queue_indices(queue);
+    if (!assigned) return false;
     s_playback_scope = PlaybackScope::SavedQueue;
     s_queue_position = std::min(current, count - 1);
     s_queue_position_valid = true;
@@ -390,15 +435,16 @@ bool build_shuffle_queue()
 
     const size_t count = playback_queue_count();
     if (count == 0 || count > static_cast<size_t>(0xFFFFFFFFu)) return false;
-    s_shuffle_order = static_cast<uint32_t *>(heap_caps_malloc(
-        count * sizeof(uint32_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    using ShuffleIndex = std::remove_pointer_t<decltype(s_shuffle_order)>;
+    s_shuffle_order = static_cast<ShuffleIndex *>(heap_caps_malloc(
+        count * sizeof(ShuffleIndex), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
     if (!s_shuffle_order) {
-        s_shuffle_order = static_cast<uint32_t *>(heap_caps_malloc(
-            count * sizeof(uint32_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+        s_shuffle_order = static_cast<ShuffleIndex *>(heap_caps_malloc(
+            count * sizeof(ShuffleIndex), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
     }
     if (!s_shuffle_order) return false;
     s_shuffle_count = count;
-    for (size_t i = 0; i < count; ++i) s_shuffle_order[i] = static_cast<uint32_t>(i);
+    for (size_t i = 0; i < count; ++i) s_shuffle_order[i] = static_cast<ShuffleIndex>(i);
     for (size_t i = count; i > 1; --i) {
         const size_t other = esp_random() % i;
         std::swap(s_shuffle_order[i - 1], s_shuffle_order[other]);
@@ -472,14 +518,34 @@ bool make_queue_editable()
     if (s_playback_scope == PlaybackScope::SavedQueue) {
         if (s_saved_queue) return true;
         if (s_saved_queue_count != 0) return false;
+#if defined(LYRA_PLATFORM_DENVER)
+        return true;
+#else
         s_saved_queue = allocate_queue_indices();
         return s_saved_queue != nullptr;
+#endif
     }
 
     const size_t count = s_has_active_queue ? playback_queue_count() : 0;
     if (count > lyra::media::kMaxTracks) return false;
     size_t current = 0;
     const bool have_current = count > 0 && current_queue_position(&current);
+#if defined(LYRA_PLATFORM_DENVER)
+    uint16_t *queue = count ? static_cast<uint16_t *>(std::malloc(count * sizeof(uint16_t))) : nullptr;
+    if (count && !queue) return false;
+    for (size_t i = 0; i < count; ++i) {
+        size_t track_idx = 0;
+        if (!queue_track_at(i, &track_idx)) {
+            std::free(queue);
+            return false;
+        }
+        queue[i] = static_cast<uint16_t>(track_idx);
+    }
+    clear_saved_queue();
+    s_saved_queue = queue;
+    s_saved_queue_count = count;
+    s_saved_queue_capacity = count;
+#else
     size_t *queue = allocate_queue_indices();
     if (!queue) return false;
     for (size_t i = 0; i < count; ++i) {
@@ -492,6 +558,7 @@ bool make_queue_editable()
     clear_saved_queue();
     s_saved_queue = queue;
     s_saved_queue_count = count;
+#endif
     s_playback_scope = PlaybackScope::SavedQueue;
     s_shuffle = false;
     reset_shuffle_queue();
@@ -524,14 +591,8 @@ bool play_file_queue(const size_t *indices, size_t count, size_t position)
     if (!indices || !count || count > lyra::media::kMaxTracks || position >= count) return false;
     lyra::media::Track selected{};
     if (!lyra::media::track_at(indices[position], &selected)) return false;
-    // Queue editing expects enough space to append up to the product ceiling.
-    auto *queue = allocate_queue_indices();
-    if (!queue) return false;
-    std::memcpy(queue, indices, count * sizeof(size_t));
     discard_pending_saved_queue();
-    clear_saved_queue();
-    s_saved_queue = queue;
-    s_saved_queue_count = count;
+    if (!assign_saved_queue(indices, count)) return false;
     s_playback_scope = PlaybackScope::SavedQueue;
     s_shuffle = false;
     reset_shuffle_queue();
@@ -561,9 +622,14 @@ bool add_tracks_to_queue(const size_t *track_indices, size_t count, QueueInsertM
         insertion = 0;
     }
 
+#if defined(LYRA_PLATFORM_DENVER)
+    if (!ensure_saved_queue_capacity(previous_count + count)) return false;
+#endif
     std::memmove(s_saved_queue + insertion + count, s_saved_queue + insertion,
-                 (previous_count - insertion) * sizeof(size_t));
-    std::memcpy(s_saved_queue + insertion, track_indices, count * sizeof(size_t));
+                 (previous_count - insertion) * sizeof(SavedQueueIndex));
+    for (size_t i = 0; i < count; ++i) {
+        s_saved_queue[insertion + i] = static_cast<SavedQueueIndex>(track_indices[i]);
+    }
     s_saved_queue_count += count;
 
     if (previous_count == 0) {
@@ -604,7 +670,7 @@ bool remove_queue_entry(size_t queue_position)
     const bool removing_current = have_current && current == queue_position;
     const size_t old_count = s_saved_queue_count;
     std::memmove(s_saved_queue + queue_position, s_saved_queue + queue_position + 1,
-                 (old_count - queue_position - 1) * sizeof(size_t));
+                 (old_count - queue_position - 1) * sizeof(SavedQueueIndex));
     --s_saved_queue_count;
 
     if (s_saved_queue_count == 0) {
@@ -753,6 +819,9 @@ void play_queue_position(size_t queue_position, bool navigate_to_player)
     s_current_track = track_index;
     s_has_active_queue = true;
     s_audio_eof_seen = false;
+    if (!navigate_to_player) {
+        render(View::Queue);
+    }
     lyra::media::Track track{};
     if (lyra::media::track_at(s_current_track, &track)) {
         const esp_err_t audio_ret = start_track_audio(track);
@@ -761,7 +830,6 @@ void play_queue_position(size_t queue_position, bool navigate_to_player)
         }
     }
     if (navigate_to_player) navigate_to(View::Player);
-    else render(View::Queue);
 }
 
 bool move_in_playback_queue(int direction, bool automatic)
@@ -975,6 +1043,15 @@ void update_virtual_transport()
     set_label_text_if_changed(s_virtual_play_icon, audio.playing && !audio.paused ? LV_SYMBOL_PAUSE : LV_SYMBOL_PLAY);
 }
 
+#if defined(LYRA_PLATFORM_DENVER)
+void refresh_menu_after_queue_restore()
+{
+    if (s_screen && s_view == View::Menu && s_listening_hub) {
+        render(View::Menu);
+    }
+}
+#endif
+
 void nav_play_cb(lv_event_t *)
 {
 #if defined(LYRA_PLATFORM_DENVER)
@@ -997,8 +1074,22 @@ void nav_play_cb(lv_event_t *)
                 if (lyra::audio::toggle_pause() == ESP_OK) begin_crossfade_fade_in();
                 else lyra::audio::set_transition_gain(100);
             }
-        } else if (restart_current_track()) {
-            begin_crossfade_fade_in();
+        } else {
+            if (!s_has_active_queue && lyra::media::track_count() > 0) {
+                size_t first_track = 0;
+                if (lyra::media::sorted_track_at(0, &first_track)) {
+                    s_playback_scope = PlaybackScope::AllSongs;
+                    s_has_active_queue = true;
+                    s_current_track = first_track;
+                    s_queue_position = 0;
+                    s_queue_position_valid = true;
+                    reset_shuffle_queue();
+                    if (s_shuffle) build_shuffle_queue();
+                }
+            }
+            if (restart_current_track()) {
+                begin_crossfade_fade_in();
+            }
         }
     }
 #if !defined(LYRA_PLATFORM_DENVER)

@@ -12,13 +12,8 @@ namespace lyra::i18n {
 namespace {
 
 #if defined(LYRA_PLATFORM_DENVER)
-struct CatalogEntry {
-    const char *text;
-    const char *many;
-};
-
-#define LYRA_I18N_COUNT(id, en_one, en_many, ...) {en_one, en_many},
-#define LYRA_I18N_ENTRY(id, en, ...) {en, en},
+size_t index_of(StringId id);
+#include "denver_i18n_table.inc"
 #else
 struct CatalogEntry {
     const char *text[kLanguageCount];
@@ -44,12 +39,12 @@ struct CatalogEntry {
       {en, fr, de, es, it, ja, ko, ru, zh_hans, zh_hant}, \
       {en, fr, de, es, it, ja, ko, ru, zh_hans, zh_hant}, \
       {en, fr, de, es, it, ja, ko, ru, zh_hans, zh_hant} },
-#endif
 static const CatalogEntry kCatalog[] = {
 #include "../../tools/i18n/lyra_i18n_catalog.inc"
 };
 #undef LYRA_I18N_ENTRY
 #undef LYRA_I18N_COUNT
+#endif
 
 Language s_language = Language::English;
 
@@ -60,9 +55,9 @@ size_t index_of(StringId id)
 }
 
 #if defined(LYRA_PLATFORM_DENVER)
-const char *count_format(const CatalogEntry &entry, Language, uint32_t count)
+const char *denver_str(uint16_t offset)
 {
-    return count == 1 ? entry.text : entry.many;
+    return reinterpret_cast<const char *>(kDenverPool + offset);
 }
 #else
 size_t language_index(Language language)
@@ -112,7 +107,7 @@ const char *tr(StringId id, Language language)
 {
 #if defined(LYRA_PLATFORM_DENVER)
     (void)language;
-    return kCatalog[index_of(id)].text;
+    return denver_str(kDenverOffsets[index_of(id)]);
 #else
     return kCatalog[index_of(id)].text[language_index(language)];
 #endif
@@ -242,9 +237,15 @@ void format_float(StringId id, double value, char *output, size_t capacity)
 void format_count(StringId id, uint32_t count, char *output, size_t capacity)
 {
     if (!output || capacity == 0) return;
+#if defined(LYRA_PLATFORM_DENVER)
+    const uint16_t offset = count == 1 ? kDenverOffsets[index_of(id)]
+                                       : denver_count_many_offset(id);
+    std::snprintf(output, capacity, denver_str(offset), static_cast<unsigned>(count));
+#else
     const CatalogEntry &entry = kCatalog[index_of(id)];
     std::snprintf(output, capacity, count_format(entry, s_language, count),
                   static_cast<unsigned>(count));
+#endif
 }
 
 } // namespace lyra::i18n

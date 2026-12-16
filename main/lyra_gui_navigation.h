@@ -10,3 +10,4 @@
 bool lyra_gui_platform_back();
 void lyra_gui_platform_volume(int direction);
 bool lyra_gui_platform_swipe(int direction);
+bool lyra_gui_platform_swipe_blocked();

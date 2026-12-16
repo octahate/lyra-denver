@@ -5,6 +5,9 @@
 
 #include "../lyra_gui_internal.h"
 #include "lyra_gui_ime.h"
+#if defined(LYRA_PLATFORM_DENVER)
+#include "lyra_denver_audio.h"
+#endif
 
 #include <cstdlib>
 
@@ -132,6 +135,7 @@ const char *search_empty_message(lyra::media::SearchCategory category)
 
 void populate_search_results()
 {
+    s_list_page_count = 0;
     if (!s_search_results) return;
     lv_obj_clean(s_search_results);
     if (!s_search_query[0]) {
@@ -158,6 +162,16 @@ void populate_search_results()
         make_label(s_search_results, s_search_error, kTextMuted);
         return;
     }
+#if defined(LYRA_PLATFORM_DENVER)
+    // Never keep 5 heavy song rows + marquees alive simultaneously with the 30-key keyboard.
+    if (s_search_keyboard_visible) {
+        char prompt[64];
+        format_text(lyra::i18n::StringId::TapSearchToFind,
+                    search_category_name(s_search_category), prompt, sizeof(prompt));
+        make_label(s_search_results, prompt, kTextMuted);
+        return;
+    }
+#endif
     if (!status.ready || std::strcmp(s_submitted_search_query, s_search_query) != 0 ||
         s_submitted_search_category != s_search_category) {
         char prompt[64];
@@ -233,6 +247,9 @@ void search_category_cb(lv_event_t *event)
         if (result == ESP_OK) {
             copy_ui_text(s_submitted_search_query, sizeof(s_submitted_search_query), s_search_query);
             s_submitted_search_category = s_search_category;
+#if defined(LYRA_PLATFORM_DENVER)
+            s_seen_search_generation = lyra::media::search_status().generation;
+#endif
         } else {
             copy_ui_text(s_search_error, sizeof(s_search_error),
                          tr(lyra::i18n::StringId::SearchBusy));
@@ -266,12 +283,63 @@ void ime_candidate_cb(lv_event_t *event);
 void ime_candidate_page_cb(lv_event_t *event);
 void kana_modifier_cb(lv_event_t *event);
 
+#if defined(LYRA_PLATFORM_DENVER)
+lv_style_t s_denver_key_style{};
+lv_style_t s_denver_key_pressed_style{};
+lv_style_t s_denver_key_label_style{};
+bool s_denver_key_styles_ready = false;
+
+void refresh_denver_key_styles()
+{
+    if (!s_denver_key_styles_ready) {
+        lv_style_init(&s_denver_key_style);
+        lv_style_init(&s_denver_key_pressed_style);
+        lv_style_init(&s_denver_key_label_style);
+        s_denver_key_styles_ready = true;
+    }
+    lv_style_set_bg_color(&s_denver_key_style, kSurfaceRaised);
+    lv_style_set_bg_opa(&s_denver_key_style, LV_OPA_COVER);
+    lv_style_set_border_width(&s_denver_key_style, 1);
+    lv_style_set_border_color(&s_denver_key_style, kDivider);
+    lv_style_set_radius(&s_denver_key_style, 8);
+    lv_style_set_pad_all(&s_denver_key_style, 0);
+    lv_style_set_shadow_width(&s_denver_key_style, 0);
+
+    lv_style_set_bg_color(&s_denver_key_pressed_style, kAccentSurface);
+    lv_style_set_bg_opa(&s_denver_key_pressed_style, LV_OPA_COVER);
+    lv_style_set_border_color(&s_denver_key_pressed_style, kAccent);
+
+    lv_style_set_text_color(&s_denver_key_label_style, kTextPrimary);
+    lv_style_set_text_font(&s_denver_key_label_style, lyra::font::ui());
+}
+
+lv_obj_t *make_denver_keyboard_key(lv_obj_t *parent, int x, int y, int width, int height,
+                                   const char *text)
+{
+    lyra_denver_audio_poll_during_layout();
+    lv_obj_t *key = lv_button_create(parent);
+    lv_obj_add_style(key, &s_denver_key_style, 0);
+    lv_obj_add_style(key, &s_denver_key_pressed_style, LV_STATE_PRESSED);
+    lv_obj_set_pos(key, x, y);
+    lv_obj_set_size(key, width, height);
+    lv_obj_t *label = lv_label_create(key);
+    lv_obj_add_style(label, &s_denver_key_label_style, 0);
+    lv_label_set_text_static(label, text);
+    lv_obj_center(label);
+    return key;
+}
+#endif
+
 void make_keyboard_command_key(lv_obj_t *parent, int x, int y, int width, int height,
                                const char *label_text, KeyboardCommand command)
 {
+#if defined(LYRA_PLATFORM_DENVER)
+    lv_obj_t *key = make_denver_keyboard_key(parent, x, y, width, height, label_text);
+#else
     lv_obj_t *key = make_button(parent, x, y, width, height, kSurfaceRaised, 5);
     lv_obj_t *label = make_label(key, label_text, kTextPrimary);
     lv_obj_center(label);
+#endif
     lv_obj_add_event_cb(key, keyboard_action_cb, LV_EVENT_CLICKED,
                         reinterpret_cast<void *>(static_cast<uintptr_t>(command)));
 }
@@ -294,9 +362,13 @@ void make_keyboard_text_key(lv_obj_t *parent, int x, int y, int width, int heigh
                                  KeyboardCommand::Backspace);
         return;
     }
+#if defined(LYRA_PLATFORM_DENVER)
+    lv_obj_t *key = make_denver_keyboard_key(parent, x, y, width, height, text);
+#else
     lv_obj_t *key = make_button(parent, x, y, width, height, kSurfaceRaised, 5);
     lv_obj_t *label = make_label(key, text, kTextPrimary);
     lv_obj_center(label);
+#endif
     char *key_value = const_cast<char *>(text);
     lv_obj_add_event_cb(key, keyboard_text_cb, LV_EVENT_PRESSED, key_value);
     lv_obj_add_event_cb(key, keyboard_text_cb, LV_EVENT_LONG_PRESSED_REPEAT, key_value);
@@ -485,6 +557,9 @@ void make_kana_keyboard(lv_obj_t *keyboard, const char *action)
 
 void make_library_keyboard_impl(lv_obj_t *keyboard, const char *action)
 {
+#if defined(LYRA_PLATFORM_DENVER)
+    refresh_denver_key_styles();
+#endif
     s_ime_candidates = nullptr;
     if (s_keyboard_picker_visible) {
         make_keyboard_picker(keyboard);
@@ -676,6 +751,36 @@ void update_kana_flick_picker(KanaFlickKey *context, size_t selected)
     }
 }
 
+void rebuild_keyboard_only_async_cb(void *)
+{
+    if (!s_search_keyboard) return;
+    if (s_view != View::Search && s_view != View::PlaylistCreate) return;
+    lv_obj_clean(s_search_keyboard);
+    const char *action = s_view == View::PlaylistCreate ?
+        tr(lyra::i18n::StringId::SaveKey) : tr(lyra::i18n::StringId::SearchKey);
+    make_library_keyboard_impl(s_search_keyboard, action);
+    lv_obj_invalidate(s_search_keyboard);
+}
+
+#if defined(LYRA_PLATFORM_DENVER)
+void submit_search_async_cb(void *)
+{
+    if (s_view != View::Search || !s_search_results) return;
+    s_search_keyboard_visible = false;
+    if (s_search_keyboard) {
+        lv_obj_clean(s_search_keyboard);
+        lv_obj_add_flag(s_search_keyboard, LV_OBJ_FLAG_HIDDEN);
+    }
+    if (s_search_keyboard_toggle) {
+        lv_label_set_text(s_search_keyboard_toggle, LV_SYMBOL_UP);
+    }
+    const int h = std::max(20, content_height(72) - 84);
+    lv_obj_set_height(s_search_results, h);
+    populate_search_results();
+    lv_obj_invalidate(s_search_results);
+}
+#endif
+
 void keyboard_action_cb(lv_event_t *event)
 {
     const auto command = static_cast<KeyboardCommand>(
@@ -684,6 +789,12 @@ void keyboard_action_cb(lv_event_t *event)
     const size_t capacity = keyboard_input_capacity();
     switch (command) {
         case KeyboardCommand::ToggleSymbols:
+#if defined(LYRA_PLATFORM_DENVER)
+            s_library_keyboard_accents = false;
+            s_library_keyboard_symbols = !s_library_keyboard_symbols;
+            lv_async_call(rebuild_keyboard_only_async_cb, nullptr);
+            return;
+#else
             if (keyboard_layout() == KeyboardLayout::English) {
                 if (s_library_keyboard_accents) {
                     s_library_keyboard_accents = false;
@@ -701,6 +812,7 @@ void keyboard_action_cb(lv_event_t *event)
             }
             render(s_view);
             return;
+#endif
         case KeyboardCommand::Backspace:
             lyra::gui::ime::backspace(ime_layout(), text, capacity);
             break;
@@ -742,7 +854,7 @@ void keyboard_action_cb(lv_event_t *event)
 #if defined(LYRA_PLATFORM_DENVER)
                 } else {
                     show_notice(tr(lyra::i18n::StringId::Playlists),
-                                "Use a unique name. Denver holds up to four named playlists per session.");
+                                "Use a unique name. Denver holds up to four named playlists.");
 #endif
                 }
                 return;
@@ -752,11 +864,18 @@ void keyboard_action_cb(lv_event_t *event)
             if (lyra::media::start_search(s_search_category, s_search_query) == ESP_OK) {
                 copy_ui_text(s_submitted_search_query, sizeof(s_submitted_search_query), s_search_query);
                 s_submitted_search_category = s_search_category;
+#if defined(LYRA_PLATFORM_DENVER)
+                s_seen_search_generation = lyra::media::search_status().generation;
+#endif
             } else {
                 copy_ui_text(s_search_error, sizeof(s_search_error),
                              tr(lyra::i18n::StringId::SearchBusy));
             }
+#if defined(LYRA_PLATFORM_DENVER)
+            lv_async_call(submit_search_async_cb, nullptr);
+#else
             render(View::Search);
+#endif
             return;
     }
     update_keyboard_display();
@@ -891,9 +1010,25 @@ void toggle_search_keyboard_cb(lv_event_t *)
                       s_search_keyboard_visible ? LV_SYMBOL_DOWN : LV_SYMBOL_UP);
 #if defined(LYRA_PLATFORM_DENVER)
     constexpr int body_top = 72;
+    if (s_search_keyboard_visible) {
+        // Free results rows first so keyboard creation never peaks LVGL heap.
+        populate_search_results();
+        lv_obj_clean(s_search_keyboard);
+        lv_obj_remove_flag(s_search_keyboard, LV_OBJ_FLAG_HIDDEN);
+        make_library_keyboard(s_search_keyboard, tr(lyra::i18n::StringId::SearchKey));
+        const int keyboard_y = std::max(0, content_height(body_top) - library_keyboard_height());
+        const int h = std::max(20, keyboard_y - 84);
+        lv_obj_set_height(s_search_results, h);
+    } else {
+        lv_obj_clean(s_search_keyboard);
+        lv_obj_add_flag(s_search_keyboard, LV_OBJ_FLAG_HIDDEN);
+        const int h = std::max(20, content_height(body_top) - 84);
+        lv_obj_set_height(s_search_results, h);
+        populate_search_results();
+    }
+    lv_obj_invalidate(s_search_results);
 #else
     constexpr int body_top = kStatusHeight;
-#endif
     if (s_search_keyboard_visible) {
         lv_obj_remove_flag(s_search_keyboard, LV_OBJ_FLAG_HIDDEN);
         const int keyboard_y = std::max(0, content_height(body_top) - library_keyboard_height());
@@ -905,6 +1040,7 @@ void toggle_search_keyboard_cb(lv_event_t *)
         lv_obj_set_height(s_search_results, h);
     }
     lv_obj_invalidate(s_search_results);
+#endif
 }
 
 void render_search()
@@ -916,17 +1052,25 @@ void render_search()
     constexpr int body_top = kStatusHeight;
 #endif
     lv_obj_t *body = make_box(s_screen, 0, body_top, 320, content_height(body_top), kBackground);
+#if defined(LYRA_PLATFORM_DENVER)
+    constexpr int input_width = 210;
+#else
     constexpr int input_width = 170;
+#endif
     lv_obj_t *input = make_box(body, 9, 4, input_width, 43, kSurfaceRaised, 7);
+#if defined(LYRA_PLATFORM_DENVER)
+    lv_obj_add_flag(input, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(input, [](lv_event_t *e) {
+        if (!s_search_keyboard_visible) toggle_search_keyboard_cb(e);
+    }, LV_EVENT_CLICKED, nullptr);
+#endif
     lv_obj_t *magnifier = make_label(input, LV_SYMBOL_EDIT, kTextSecondary);
     lv_obj_align(magnifier, LV_ALIGN_LEFT_MID, 10, 0);
     s_search_label = make_label(input, "", kTextMuted);
     make_marquee(s_search_label, input_width - 44);
     lv_obj_align(s_search_label, LV_ALIGN_LEFT_MID, 37, 0);
     update_search_label();
-#if defined(LYRA_PLATFORM_DENVER)
-    make_keyboard_selector(body, 183, 4, 36, 43, false);
-#else
+#if !defined(LYRA_PLATFORM_DENVER)
     make_keyboard_selector(body, 183, 4, 36, 43, true);
 #endif
     make_queue_add_mode_toggle(body, 223, 7);
@@ -960,11 +1104,20 @@ void render_search()
         content_height(body_top) - 84);
     s_search_results = make_box(body, 0, 84, 320, results_height, kBackground);
     configure_cover_aware_scroll(s_search_results);
+    s_scroll_body = s_search_results;
     populate_search_results();
     s_search_keyboard = make_box(body, 0, keyboard_y, 320, keyboard_height, kKeyboardSurface);
     lv_obj_t *keyboard = s_search_keyboard;
+#if defined(LYRA_PLATFORM_DENVER)
+    if (s_search_keyboard_visible) {
+        make_library_keyboard(keyboard, tr(lyra::i18n::StringId::SearchKey));
+    } else {
+        lv_obj_add_flag(keyboard, LV_OBJ_FLAG_HIDDEN);
+    }
+#else
     make_library_keyboard(keyboard, tr(lyra::i18n::StringId::SearchKey));
     if (!s_search_keyboard_visible) lv_obj_add_flag(keyboard, LV_OBJ_FLAG_HIDDEN);
+#endif
 }
 
 void render_playlist_create()
@@ -973,16 +1126,24 @@ void render_playlist_create()
                 tr(lyra::i18n::StringId::SaveQueueAsPlaylist) :
                 tr(lyra::i18n::StringId::NewPlaylist), View::Playlists, true);
     lv_obj_t *body = make_box(s_screen, 0, 72, 320, content_height(72), kBackground);
+#if defined(LYRA_PLATFORM_DENVER)
+    lv_obj_t *input = make_box(body, 9, 8, 302, 43, kSurfaceRaised, 7);
+    s_search_label = make_label(input, "", kTextMuted);
+    make_marquee(s_search_label, 276);
+    lv_obj_align(s_search_label, LV_ALIGN_LEFT_MID, 12, 0);
+    update_search_label();
+#else
     lv_obj_t *input = make_box(body, 9, 8, 240, 43, kSurfaceRaised, 7);
     s_search_label = make_label(input, "", kTextMuted);
     make_marquee(s_search_label, 214);
     lv_obj_align(s_search_label, LV_ALIGN_LEFT_MID, 12, 0);
     update_search_label();
     make_keyboard_selector(body, 255, 8, 56, 43);
+#endif
     const int keyboard_height = library_keyboard_height();
     const int keyboard_y = content_height(72) - keyboard_height;
-    lv_obj_t *keyboard = make_box(body, 0, keyboard_y, 320, keyboard_height, kKeyboardSurface);
-    make_library_keyboard(keyboard, tr(lyra::i18n::StringId::SaveKey));
+    s_search_keyboard = make_box(body, 0, keyboard_y, 320, keyboard_height, kKeyboardSurface);
+    make_library_keyboard(s_search_keyboard, tr(lyra::i18n::StringId::SaveKey));
 }
 
 } // namespace lyra::gui::internal

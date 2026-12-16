@@ -1,4 +1,5 @@
 #include "lyra_media.h"
+#include "lyra_audio.h"
 #include "lyra_denver_catalog.h"
 #include "lyra_denver_audio.h"
 #include "lyra_denver_tags.h"
@@ -20,49 +21,147 @@ namespace lyra::media {
 namespace {
 constexpr unsigned depth_limit = 16;
 constexpr unsigned steps_per_poll = 6;
-constexpr size_t name_budget = 12 * 1024;
-constexpr size_t folder_limit = 128;
-constexpr size_t playlist_file_limit = 32;
-constexpr size_t direct_name_budget = 4096;
+constexpr size_t kBankTracks = 2;
+constexpr size_t kTrackBankSlots = 1;
+constexpr size_t kGroupBankSize = 8;
+constexpr size_t kFolderLimit = 48;
+constexpr size_t kPlaylistFileLimit = 16;
+constexpr size_t kMaxDirectTracks = 128;
+constexpr size_t kMaxPlaylistTracks = 256;
+constexpr size_t direct_name_budget = 2048;
 constexpr unsigned group_kinds = 4;
-constexpr unsigned group_limit = 64;
+constexpr unsigned group_limit = 255;
+constexpr size_t kTotalGroupPool = 255;
 constexpr char mount[] = "/sdcard";
+constexpr char db_files[2][13] = {"LYRADB0.DAT", "LYRADB1.DAT"};
+constexpr char db_magic[8] = {'L', 'Y', 'R', 'A', 'D', 'B', '0', '1'};
+constexpr uint32_t db_version = 3;
 
-struct Entry {
-    uint32_t artwork_key;
+struct DiskTrack {
+    char path[192];
+    char title[84];
+    char stem[64];
+    char artist[56];
+    char album[56];
+    char genre[32];
+    char year[8];
     uint32_t bytes;
-    uint32_t plays;
-    uint16_t path_offset;
-    uint16_t title_offset;
-    bool favorite;
+    uint32_t artwork_key;
+    uint16_t groups[group_kinds];
     int8_t replay_gain_tenths_db;
-    uint16_t recent_rank;
+    uint8_t reserved[3];
+};
+static_assert(sizeof(DiskTrack) == 512);
+
+struct DiskGroup {
+    char name[36];
+    uint16_t artist;
+    uint16_t representative;
+    uint16_t track_count;
+    uint16_t reserved;
+    uint32_t artwork_key;
+};
+static_assert(sizeof(DiskGroup) == 48);
+
+struct DiskPath {
+    char path[64];
+    char display[32];
+};
+static_assert(sizeof(DiskPath) == 96);
+
+struct DbHeader {
+    char magic[8];
+    uint32_t version;
+    uint32_t generation;
+    uint32_t track_count;
+    uint16_t group_counts[group_kinds];
+    uint16_t folder_count;
+    uint16_t playlist_file_count;
+    uint8_t capacity_reached;
+    uint8_t reserved0[3];
+    uint32_t tracks_offset;
+    uint32_t sorted_offset;
+    uint32_t groups_offset;
+    uint32_t group_order_offset;
+    uint32_t folders_offset;
+    uint32_t playlist_files_offset;
+    uint32_t checksum;
+    uint32_t sd_fp_magic;
+    uint32_t sd_fp_xor;
+    uint32_t sd_fp_sum;
+    uint32_t sd_fp_count;
+    uint8_t pad[512 - 80];
+};
+static_assert(sizeof(DbHeader) == 512);
+static_assert(offsetof(DbHeader, checksum) == 60);
+constexpr uint32_t kSdFpMagic = 0x53444650u; /* "SDFP" */
+
+struct TrackMeta {
     uint8_t groups[group_kinds];
+    uint16_t path_hash;
+    uint8_t favorite;
+    int8_t replay_gain_tenths_db;
+};
+static_assert(sizeof(TrackMeta) == 8);
+
+struct TrackBankSlot {
+    uint32_t bank_id;
+    uint32_t lru;
+    bool valid;
+    DiskTrack items[kBankTracks];
 };
 
-struct GroupEntry {
-    uint16_t name_offset;
-    uint8_t artist;
-    uint8_t representative;
+struct GroupBankCache {
+    uint32_t bank_id;
+    bool valid;
+    DiskGroup items[kGroupBankSize];
 };
 
-struct CatalogStorage {
-    Entry entries[kMaxTracks];
-    uint16_t sorted[kMaxTracks];
-    uint16_t folders[folder_limit];
-    uint16_t playlist_files[playlist_file_limit];
-    GroupEntry groups[group_kinds][group_limit];
-    uint8_t group_order[group_kinds][group_limit];
-    char names[name_budget];
+struct SortKey {
+    char prefix[6];
+    uint16_t index;
 };
+static_assert(sizeof(SortKey) == 8);
 
-struct Catalog {
-    CatalogStorage *storage;
+struct ActiveCatalog {
+    bool valid;
+    unsigned slot;
+    DbHeader hdr;
     size_t count;
-    size_t name_bytes;
+    void *blob;
+    TrackMeta *meta;
+    uint16_t *sorted;
+    uint16_t *group_order;
+    uint16_t *album_artist;
+    TrackBankSlot *track_banks;
+    GroupBankCache *group_bank;
+    uint32_t lru_clock;
+};
+
+// Single contiguous arena for scanning (~35 KiB, 1 stock OS heap descriptor total, 0 reallocs).
+struct ScanArena {
+    DiskTrack write_buf[kBankTracks];
+    DiskTrack scratch_rec;
+    Track scratch_tags;
+    SortKey keys[kMaxTracks];
+    DiskGroup groups[kTotalGroupPool];
+    uint8_t group_kind[kTotalGroupPool];
+    uint16_t group_local_id[kTotalGroupPool];
+    DiskPath folders[kFolderLimit];
+    DiskPath playlist_files[kPlaylistFileLimit];
+};
+
+struct ScanBuilder {
+    bool open;
+    unsigned slot;
+    int file;
+    size_t count;
+    size_t write_buf_used;
+    size_t total_groups;
+    size_t group_counts[group_kinds];
     size_t folder_count;
     size_t playlist_file_count;
-    uint8_t group_counts[group_kinds];
+    ScanArena *arena;
 };
 
 struct Directory {
@@ -70,57 +169,38 @@ struct Directory {
     size_t path_length;
 };
 
-Catalog active{};
-Catalog pending{};
+ActiveCatalog active{};
+ScanBuilder scan{};
 Directory directories[depth_limit]{};
 char path[kMaxPath]{};
 unsigned depth;
-size_t tag_cursor;
 Status state{};
 struct SessionPlaylist {
     char name[kMaxName];
-    uint16_t indices[kMaxTracks];
+    uint16_t indices[kMaxPlaylistTracks];
     size_t count;
 };
 SessionPlaylist *playlists[4]{};
 size_t playlist_used;
 SearchStatus search_state{};
 SearchCategory search_category;
-uint16_t search_indices[kMaxTracks];
+uint16_t *search_indices;
+size_t search_indices_cap;
 struct DirectTracks {
-    uint32_t sizes[kMaxTracks];
-    uint16_t paths[kMaxTracks];
+    uint32_t sizes[kMaxDirectTracks];
+    uint16_t paths[kMaxDirectTracks];
     char names[direct_name_budget];
 };
 DirectTracks *direct_tracks;
 size_t direct_count, direct_bytes;
 bool catalog_dirty;
-bool library_dirty;
 bool library_restored;
-bool library_save_attempted;
-
-struct LibraryHeader {
-    uint16_t names, folders, playlists;
-    uint8_t groups[group_kinds];
-};
-static_assert(sizeof(LibraryHeader) == 10);
-constexpr char library_files[][13] = {"LYRAIDX0.DAT", "LYRAIDX1.DAT", "LYRAIDX2.DAT"};
-constexpr char library_magic[8] = {'L', 'Y', 'R', 'A', 'I', 'D', 'X', '1'};
-constexpr uint32_t library_payload = sizeof(LibraryHeader) + sizeof(CatalogStorage);
-constexpr uint32_t library_format = 1;
-
-bool validate_library(const denver::SnapshotHeader &header)
-{
-    return header.payload == library_payload && header.tracks <= kMaxTracks &&
-           header.current <= 1 && header.position_ms == library_format;
-}
-
-denver::Snapshot library_store(library_files, library_magic, library_payload, validate_library);
+bool sd_changed_on_boot;
 
 constexpr char catalog_files[][13] = {"LYRAPLS0.DAT", "LYRAPLS1.DAT", "LYRAPLS2.DAT"};
 constexpr char catalog_magic[8] = {'L', 'Y', 'R', 'A', 'P', 'L', 'S', '1'};
 constexpr uint32_t max_catalog_payload =
-    kMaxTracks * (kMaxPath + 8) + 4 * (kMaxName + 4 + kMaxTracks * kMaxPath);
+    kMaxTracks * (kMaxPath + 8) + 4 * (kMaxName + 4 + kMaxPlaylistTracks * kMaxPath);
 
 struct SavedTrackState {
     uint8_t path_length;
@@ -150,6 +230,112 @@ char fold(char character)
     return character >= 'A' && character <= 'Z' ? character + ('a' - 'A') : character;
 }
 
+uint16_t path_hash16(const char *text)
+{
+    uint32_t h = 2166136261u;
+    if (text) {
+        for (; *text; ++text)
+            h = (h ^ static_cast<uint8_t>(fold(*text))) * 16777619u;
+    }
+    return static_cast<uint16_t>((h ^ (h >> 16)) & 0xFFFFu);
+}
+
+void copy_str(char *dst, size_t dst_size, const char *src)
+{
+    if (!dst_size) return;
+    if (!src) { dst[0] = '\0'; return; }
+    size_t i = 0;
+    while (i + 1 < dst_size && src[i]) {
+        dst[i] = src[i];
+        ++i;
+    }
+    dst[i] = '\0';
+}
+
+uint32_t db_header_crc(const DbHeader &hdr)
+{
+    return ~denver_state_crc32(UINT32_MAX, &hdr, offsetof(DbHeader, checksum));
+}
+
+size_t total_group_count(const uint16_t counts[group_kinds])
+{
+    return static_cast<size_t>(counts[0]) + counts[1] + counts[2] + counts[3];
+}
+
+size_t group_base_offset(const uint16_t counts[group_kinds], unsigned kind)
+{
+    size_t base = 0;
+    for (unsigned k = 0; k < kind; ++k) base += counts[k];
+    return base;
+}
+
+const DiskTrack *load_track_record(ActiveCatalog &cat, size_t index)
+{
+    if (!cat.valid || !cat.track_banks || index >= cat.count)
+        return nullptr;
+    const uint32_t bank_id = static_cast<uint32_t>(index / kBankTracks);
+    for (size_t s = 0; s < kTrackBankSlots; ++s) {
+        if (cat.track_banks[s].valid && cat.track_banks[s].bank_id == bank_id) {
+            cat.track_banks[s].lru = ++cat.lru_clock;
+            return &cat.track_banks[s].items[index % kBankTracks];
+        }
+    }
+    size_t victim = 0;
+    for (size_t s = 1; s < kTrackBankSlots; ++s) {
+        if (!cat.track_banks[s].valid ||
+            (cat.track_banks[victim].valid && cat.track_banks[s].lru < cat.track_banks[victim].lru)) {
+            victim = s;
+        }
+    }
+    TrackBankSlot &slot = cat.track_banks[victim];
+    slot.valid = false;
+    const int file = denver_sd_open_metadata(db_files[cat.slot]);
+    if (file < 0 || file > 3)
+        return nullptr;
+    const uint32_t first = bank_id * kBankTracks;
+    const uint32_t count = (cat.count - first < kBankTracks)
+        ? static_cast<uint32_t>(cat.count - first)
+        : static_cast<uint32_t>(kBankTracks);
+    const uint32_t offset = cat.hdr.tracks_offset + first * sizeof(DiskTrack);
+    const bool ok = denver_sd_seek(file, static_cast<int32_t>(offset)) == static_cast<int32_t>(offset) &&
+                    denver::read_exact(file, slot.items, count * sizeof(DiskTrack));
+    denver_sd_close(file);
+    if (!ok)
+        return nullptr;
+    slot.bank_id = bank_id;
+    slot.lru = ++cat.lru_clock;
+    slot.valid = true;
+    return &slot.items[index % kBankTracks];
+}
+
+const DiskGroup *load_group_record(ActiveCatalog &cat, unsigned kind, size_t index)
+{
+    if (!cat.valid || !cat.group_bank || kind >= group_kinds || index >= cat.hdr.group_counts[kind])
+        return nullptr;
+    const size_t flat = group_base_offset(cat.hdr.group_counts, kind) + index;
+    const uint32_t bank_id = static_cast<uint32_t>(flat / kGroupBankSize);
+    if (cat.group_bank->valid && cat.group_bank->bank_id == bank_id)
+        return &cat.group_bank->items[flat % kGroupBankSize];
+    cat.group_bank->valid = false;
+    const int file = denver_sd_open_metadata(db_files[cat.slot]);
+    if (file < 0 || file > 3)
+        return nullptr;
+    const size_t total = total_group_count(cat.hdr.group_counts);
+    const uint32_t first = bank_id * kGroupBankSize;
+    const uint32_t count = (total - first < kGroupBankSize)
+        ? static_cast<uint32_t>(total - first)
+        : static_cast<uint32_t>(kGroupBankSize);
+    const uint32_t offset = cat.hdr.groups_offset + first * sizeof(DiskGroup);
+    const bool ok = denver_sd_seek(file, static_cast<int32_t>(offset)) == static_cast<int32_t>(offset) &&
+                    denver::read_exact(file, cat.group_bank->items, count * sizeof(DiskGroup));
+    denver_sd_close(file);
+    if (!ok)
+        return nullptr;
+    cat.group_bank->bank_id = bank_id;
+    cat.group_bank->valid = true;
+    return &cat.group_bank->items[flat % kGroupBankSize];
+}
+
 int compare_text(const char *left, const char *right)
 {
     while (*left && fold(*left) == fold(*right)) {
@@ -176,12 +362,16 @@ static bool contains_folded(const char *text, const char *query)
     return false;
 }
 
-bool find_catalog_path(const Catalog &catalog, const char *name, size_t *track_index)
+bool find_catalog_path(ActiveCatalog &catalog, const char *name, size_t *track_index)
 {
-    if (!name || !track_index || !catalog.storage)
+    if (!name || !track_index || !catalog.valid || !catalog.meta)
         return false;
+    const uint16_t h = path_hash16(name);
     for (size_t i = 0; i < catalog.count; ++i) {
-        if (compare_text(name, catalog.storage->names + catalog.storage->entries[i].path_offset) == 0) {
+        if (catalog.meta[i].path_hash != h)
+            continue;
+        const DiskTrack *rec = load_track_record(catalog, i);
+        if (rec && compare_text(name, rec->path) == 0) {
             *track_index = i;
             return true;
         }
@@ -203,24 +393,141 @@ void clear_session_playlists()
     reset_search();
 }
 
-void discard(Catalog &catalog)
+void discard_active(ActiveCatalog &cat)
 {
-    free(catalog.storage);
-    catalog = {};
+    free(cat.blob);
+    cat = {};
 }
 
-void transfer_session_state()
+void discard_scan()
 {
-    if (!active.storage || !pending.storage)
+    if (scan.open && scan.file >= 0)
+        denver_sd_close(scan.file);
+    free(scan.arena);
+    scan = {};
+    scan.file = -1;
+}
+
+bool open_db_write(unsigned slot, int &file)
+{
+    file = denver_sd_open_state(db_files[slot], 0);
+    if (file < 0 || file > 3)
+        file = denver_sd_open_state(db_files[slot], 1);
+    return file >= 0 && file <= 3;
+}
+
+static size_t align8(size_t n) { return (n + 7u) & ~size_t(7); }
+
+bool load_active_from_slot(unsigned slot, const DbHeader &hdr, ActiveCatalog &out)
+{
+    ActiveCatalog cat{};
+    cat.slot = slot;
+    cat.hdr = hdr;
+    cat.count = hdr.track_count;
+    const size_t tg = total_group_count(hdr.group_counts);
+    const size_t albums = hdr.group_counts[static_cast<unsigned>(GroupKind::Album)];
+
+    // Pack every ActiveCatalog buffer into ONE contiguous OS heap allocation
+    // so Denver's 32-descriptor stock heap pool is never exhausted.
+    const size_t sz_meta = cat.count ? align8(cat.count * sizeof(TrackMeta)) : 0;
+    const size_t sz_sorted = cat.count ? align8(cat.count * sizeof(uint16_t)) : 0;
+    const size_t sz_tbanks = cat.count ? align8(kTrackBankSlots * sizeof(TrackBankSlot)) : 0;
+    const size_t sz_gorder = tg ? align8(tg * sizeof(uint16_t)) : 0;
+    const size_t sz_gbank = tg ? align8(sizeof(GroupBankCache)) : 0;
+    const size_t sz_aart = albums ? align8(albums * sizeof(uint16_t)) : 0;
+    const size_t total_blob = sz_meta + sz_sorted + sz_tbanks + sz_gorder + sz_gbank + sz_aart;
+    if (total_blob) {
+        cat.blob = calloc(1, total_blob);
+        if (!cat.blob)
+            return false;
+        uint8_t *p = static_cast<uint8_t *>(cat.blob);
+        if (sz_meta) { cat.meta = reinterpret_cast<TrackMeta *>(p); p += sz_meta; }
+        if (sz_sorted) { cat.sorted = reinterpret_cast<uint16_t *>(p); p += sz_sorted; }
+        if (sz_tbanks) { cat.track_banks = reinterpret_cast<TrackBankSlot *>(p); p += sz_tbanks; }
+        if (sz_gorder) { cat.group_order = reinterpret_cast<uint16_t *>(p); p += sz_gorder; }
+        if (sz_gbank) { cat.group_bank = reinterpret_cast<GroupBankCache *>(p); p += sz_gbank; }
+        if (sz_aart) { cat.album_artist = reinterpret_cast<uint16_t *>(p); p += sz_aart; }
+    }
+
+    const int file = denver_sd_open_metadata(db_files[slot]);
+    if (file < 0 || file > 3) {
+        discard_active(cat);
+        return false;
+    }
+
+    bool ok = true;
+    // Stream tracks bank by bank to populate compact TrackMeta in RAM.
+    if (cat.count) {
+        ok = denver_sd_seek(file, static_cast<int32_t>(hdr.tracks_offset)) == static_cast<int32_t>(hdr.tracks_offset);
+        for (size_t base = 0; ok && base < cat.count; base += kBankTracks) {
+            const size_t n = (cat.count - base < kBankTracks) ? (cat.count - base) : kBankTracks;
+            ok = denver::read_exact(file, cat.track_banks[0].items, n * sizeof(DiskTrack));
+            if (!ok) break;
+            for (size_t i = 0; i < n; ++i) {
+                const DiskTrack &rec = cat.track_banks[0].items[i];
+                TrackMeta &m = cat.meta[base + i];
+                m.path_hash = path_hash16(rec.path);
+                m.replay_gain_tenths_db = rec.replay_gain_tenths_db;
+                for (unsigned k = 0; k < group_kinds; ++k)
+                    m.groups[k] = static_cast<uint8_t>(
+                        rec.groups[k] <= hdr.group_counts[k] && rec.groups[k] <= group_limit ?
+                        rec.groups[k] : 0);
+            }
+        }
+        cat.track_banks[0].valid = false;
+        if (ok) {
+            ok = denver_sd_seek(file, static_cast<int32_t>(hdr.sorted_offset)) == static_cast<int32_t>(hdr.sorted_offset) &&
+                 denver::read_exact(file, cat.sorted, cat.count * sizeof(uint16_t));
+            for (size_t i = 0; ok && i < cat.count; ++i)
+                if (cat.sorted[i] >= cat.count) ok = false;
+        }
+    }
+    if (ok && tg) {
+        ok = denver_sd_seek(file, static_cast<int32_t>(hdr.group_order_offset)) == static_cast<int32_t>(hdr.group_order_offset) &&
+             denver::read_exact(file, cat.group_order, tg * sizeof(uint16_t));
+        for (unsigned k = 0; ok && k < group_kinds; ++k) {
+            const size_t base = group_base_offset(hdr.group_counts, k);
+            for (size_t i = 0; i < hdr.group_counts[k]; ++i)
+                if (cat.group_order[base + i] >= hdr.group_counts[k]) ok = false;
+        }
+    }
+    if (ok && albums) {
+        const size_t album_base = group_base_offset(hdr.group_counts, static_cast<unsigned>(GroupKind::Album));
+        const uint32_t album_off = hdr.groups_offset + static_cast<uint32_t>(album_base * sizeof(DiskGroup));
+        ok = denver_sd_seek(file, static_cast<int32_t>(album_off)) == static_cast<int32_t>(album_off);
+        for (size_t base = 0; ok && base < albums; base += kGroupBankSize) {
+            const size_t n = (albums - base < kGroupBankSize) ? (albums - base) : kGroupBankSize;
+            ok = denver::read_exact(file, cat.group_bank->items, n * sizeof(DiskGroup));
+            if (!ok) break;
+            for (size_t i = 0; i < n; ++i)
+                cat.album_artist[base + i] = cat.group_bank->items[i].artist;
+        }
+        cat.group_bank->valid = false;
+    }
+    denver_sd_close(file);
+    if (!ok) {
+        discard_active(cat);
+        return false;
+    }
+    cat.valid = true;
+    out = cat;
+    return true;
+}
+
+void transfer_session_state(ActiveCatalog &old_cat, ActiveCatalog &new_cat)
+{
+    if (!old_cat.valid || !new_cat.valid)
         return;
-    for (size_t i = 0; i < pending.count; ++i) {
-        Entry &target = pending.storage->entries[i];
-        size_t old_index;
-        if (find_catalog_path(active, pending.storage->names + target.path_offset, &old_index)) {
-            const Entry &source = active.storage->entries[old_index];
-            target.favorite = source.favorite;
-            target.plays = source.plays;
-            target.recent_rank = source.recent_rank;
+    for (size_t i = 0; i < old_cat.count; ++i) {
+        const TrackMeta &src = old_cat.meta[i];
+        if (!src.favorite)
+            continue;
+        const DiskTrack *rec = load_track_record(old_cat, i);
+        if (!rec) continue;
+        size_t new_index;
+        if (find_catalog_path(new_cat, rec->path, &new_index)) {
+            TrackMeta &dst = new_cat.meta[new_index];
+            dst.favorite = src.favorite;
         }
     }
     for (size_t list_index = 0; list_index < playlist_used; ++list_index) {
@@ -228,11 +535,11 @@ void transfer_session_state()
         size_t mapped = 0;
         for (size_t i = 0; i < list.count; ++i) {
             const size_t old_track = list.indices[i];
-            if (old_track >= active.count)
+            if (old_track >= old_cat.count)
                 continue;
-            const char *track_path = active.storage->names + active.storage->entries[old_track].path_offset;
+            const DiskTrack *rec = load_track_record(old_cat, old_track);
             size_t new_track;
-            if (find_catalog_path(pending, track_path, &new_track))
+            if (rec && find_catalog_path(new_cat, rec->path, &new_track))
                 list.indices[mapped++] = static_cast<uint16_t>(new_track);
         }
         list.count = mapped;
@@ -242,7 +549,7 @@ void transfer_session_state()
 
 void load_catalog_state()
 {
-    if (!active.storage || !catalog_store.find())
+    if (!active.valid || !catalog_store.find())
         return;
     const int file = catalog_store.open_read();
     if (file < 0)
@@ -265,10 +572,8 @@ void load_catalog_state()
         size_t index;
         if (!memchr(track_path, 0, record.path_length) &&
             find_catalog_path(active, track_path, &index)) {
-            Entry &entry = active.storage->entries[index];
-            entry.favorite = record.favorite != 0;
-            entry.recent_rank = record.recent_rank <= kMaxTracks ? record.recent_rank : 0;
-            entry.plays = record.plays;
+            TrackMeta &entry = active.meta[index];
+            entry.favorite = record.favorite != 0 ? 1 : 0;
         }
     }
     for (unsigned i = 0; valid && i < header.current; ++i) {
@@ -277,7 +582,7 @@ void load_catalog_state()
         valid = remaining >= sizeof(list_header) &&
                 denver::read_exact(file, &list_header, sizeof(list_header)) &&
                 list_header.name_length > 0 && list_header.name_length < kMaxName &&
-                list_header.count <= kMaxTracks &&
+                list_header.count <= kMaxPlaylistTracks &&
                 remaining - sizeof(list_header) >= list_header.name_length &&
                 denver::read_exact(file, list_name, list_header.name_length);
         if (!valid)
@@ -307,7 +612,7 @@ void load_catalog_state()
             remaining -= 1 + path_length;
             track_path[path_length] = '\0';
             size_t index;
-            if (created && created->count < kMaxTracks &&
+            if (created && created->count < kMaxPlaylistTracks &&
                 !memchr(track_path, 0, path_length) &&
                 find_catalog_path(active, track_path, &index)) {
                 created->indices[created->count++] = static_cast<uint16_t>(index);
@@ -317,86 +622,294 @@ void load_catalog_state()
     denver_sd_close(file);
 }
 
-bool restore_library()
+bool probe_db_slot(unsigned slot, DbHeader &out)
 {
-    if (!library_store.find()) return false;
-    const auto &header = library_store.header();
-    const int file = library_store.open_read();
-    if (file < 0) return false;
-    LibraryHeader info{};
-    Catalog loaded{};
-    bool valid = denver::read_exact(file, &info, sizeof(info)) &&
-                 info.names <= name_budget && info.folders <= folder_limit &&
-                 info.playlists <= playlist_file_limit;
-    if (valid) loaded.storage = static_cast<CatalogStorage *>(malloc(sizeof(CatalogStorage)));
-    valid = loaded.storage && denver::read_exact(file, loaded.storage, sizeof(CatalogStorage));
-    const int closed = denver_sd_close(file);
-    if (!valid || closed) {
-        discard(loaded);
+    const int file = denver_sd_open_metadata(db_files[slot]);
+    if (file < 0 || file > 3)
         return false;
-    }
-    uint32_t crc = denver_state_crc32(UINT32_MAX, &header, offsetof(denver::SnapshotHeader, checksum));
-    crc = denver_state_crc32(crc, &info, sizeof(info));
-    crc = denver_state_crc32(crc, loaded.storage, sizeof(CatalogStorage));
-    if (~crc != header.checksum) {
-        discard(loaded);
+    const int size = denver_sd_size(file);
+    DbHeader hdr{};
+    const bool ok = size >= static_cast<int>(sizeof(DbHeader)) &&
+                    denver::read_exact(file, &hdr, sizeof(hdr));
+    denver_sd_close(file);
+    if (!ok || memcmp(hdr.magic, db_magic, sizeof(db_magic)) != 0 ||
+        hdr.version != db_version || hdr.track_count > kMaxTracks ||
+        hdr.folder_count > kFolderLimit || hdr.playlist_file_count > kPlaylistFileLimit ||
+        hdr.checksum != db_header_crc(hdr))
         return false;
-    }
-    loaded.count = header.tracks;
-    loaded.name_bytes = info.names;
-    loaded.folder_count = info.folders;
-    loaded.playlist_file_count = info.playlists;
-    memcpy(loaded.group_counts, info.groups, sizeof(info.groups));
-    auto &data = *loaded.storage;
-    const auto valid_string = [&](uint16_t offset, size_t capacity) {
-        if (offset >= info.names) return false;
-        const size_t available = info.names - offset;
-        return memchr(data.names + offset, 0, available < capacity ? available : capacity) != nullptr;
-    };
-    const auto valid_path = [&](uint16_t offset) {
-        return valid_string(offset, kMaxPath) && !strncmp(data.names + offset, "/sdcard/", 8);
-    };
-    const auto valid_browser_path = [&](uint16_t offset) {
-        return valid_path(offset) &&
-               valid_string(offset + strlen(data.names + offset) + 1, kMaxName);
-    };
-    for (size_t i = 0; valid && i < loaded.count; ++i) {
-        auto &entry = data.entries[i];
-        valid = valid_browser_path(entry.path_offset) && valid_string(entry.title_offset, kMaxName) &&
-                data.sorted[i] < loaded.count;
-        for (unsigned k = 0; k < group_kinds; ++k)
-            valid = valid && entry.groups[k] <= info.groups[k];
-        entry.favorite = false;
-        entry.plays = 0;
-        entry.recent_rank = 0;
-    }
-    for (unsigned k = 0; valid && k < group_kinds; ++k) {
-        valid = info.groups[k] <= group_limit;
-        for (unsigned i = 0; valid && i < info.groups[k]; ++i) {
-            const auto &group = data.groups[k][i];
-            valid = valid_string(group.name_offset, k == static_cast<unsigned>(GroupKind::Year) ? 8 : kMaxName) &&
-                    group.representative < loaded.count &&
-                    group.artist <= info.groups[static_cast<unsigned>(GroupKind::Artist)] &&
-                    data.group_order[k][i] < info.groups[k];
+    for (unsigned k = 0; k < group_kinds; ++k)
+        if (hdr.group_counts[k] > group_limit) return false;
+    const uint32_t expected_end = hdr.playlist_files_offset +
+        static_cast<uint32_t>(hdr.playlist_file_count) * sizeof(DiskPath);
+    if (static_cast<uint32_t>(size) < expected_end)
+        return false;
+    out = hdr;
+    return true;
+}
+
+bool mp3_name(const char *name);
+bool playlist_name(const char *name);
+
+uint32_t fp_mix32(uint32_t x)
+{
+    x ^= x >> 16;
+    x *= 0x85ebca6bu;
+    x ^= x >> 13;
+    x *= 0xc2b2ae35u;
+    x ^= x >> 16;
+    return x;
+}
+
+bool compute_sd_fingerprint(uint32_t &out_xor, uint32_t &out_sum, uint32_t &out_count)
+{
+    out_xor = 0;
+    out_sum = 0;
+    out_count = 0;
+    if (denver_directory_open(&directories[0].stock, "/") != 0)
+        return false;
+    memcpy(path, mount, sizeof(mount));
+    directories[0].path_length = sizeof(mount) - 1;
+    unsigned fp_depth = 1;
+    uint32_t x_acc = 0x9e3779b9u;
+    uint32_t s_acc = 0x85ebca6bu;
+    uint32_t count = 0;
+    denver_dir_entry file;
+
+    while (fp_depth) {
+        Directory &directory = directories[fp_depth - 1];
+        const size_t base = directory.path_length;
+        const int result = denver_directory_next(&directory.stock, &file);
+        if (result < 0) {
+            while (fp_depth) denver_directory_close(&directories[--fp_depth].stock);
+            return false;
+        }
+        if (!result) {
+            denver_directory_close(&directory.stock);
+            --fp_depth;
+            continue;
+        }
+        if (file.name[0] == '.' || file.short_name[0] == '.' || !file.short_name[0] ||
+            (file.attributes & 0x0Eu) ||
+            !memcmp(file.name, "._", 2) || !memcmp(file.short_name, "._", 2))
+            continue;
+        const size_t length = strlen(file.short_name);
+        if (base + 1 + length >= sizeof(path) ||
+            strpbrk(file.short_name, "/\\:") != nullptr)
+            continue;
+        path[base] = '/';
+        memcpy(path + base + 1, file.short_name, length + 1);
+        const bool is_dir = (file.attributes & DENVER_SD_DIRECTORY) != 0;
+        if (is_dir) {
+            if (fp_depth == 1 && !compare_text(file.short_name, "LYRA"))
+                continue;
+            uint32_t h = 2166136261u;
+            for (const char *p = path; *p; ++p)
+                h = (h ^ static_cast<uint8_t>(fold(*p))) * 16777619u;
+            h = fp_mix32(h ^ 0xD1D1D1D1u);
+            x_acc ^= h;
+            s_acc += h;
+            ++count;
+            if (fp_depth < depth_limit &&
+                denver_directory_open(&directories[fp_depth].stock, path + sizeof(mount)) == 0) {
+                directories[fp_depth].path_length = base + 1 + length;
+                ++fp_depth;
+            }
+            continue;
+        }
+        if (((mp3_name(file.short_name) || denver_pcm_format(file.short_name)) && file.size >= 4096) ||
+            playlist_name(file.name) || playlist_name(file.short_name)) {
+            uint32_t h = 2166136261u;
+            for (const char *p = path; *p; ++p)
+                h = (h ^ static_cast<uint8_t>(fold(*p))) * 16777619u;
+            h = (h ^ file.size) * 16777619u;
+            h = (h ^ ((static_cast<uint32_t>(file.date) << 16) | file.time)) * 16777619u;
+            h = fp_mix32(h);
+            x_acc ^= h;
+            s_acc += h;
+            ++count;
         }
     }
-    for (size_t i = 0; valid && i < loaded.folder_count; ++i)
-        valid = valid_browser_path(data.folders[i]);
-    for (size_t i = 0; valid && i < loaded.playlist_file_count; ++i)
-        valid = valid_browser_path(data.playlist_files[i]);
-    if (!valid) {
-        discard(loaded);
-        return false;
-    }
+    out_xor = x_acc;
+    out_sum = s_acc;
+    out_count = count;
+    return true;
+}
 
+bool restore_library()
+{
+    int best_slot = -1;
+    DbHeader best_hdr{};
+    for (unsigned s = 0; s < 2; ++s) {
+        DbHeader candidate{};
+        if (probe_db_slot(s, candidate) &&
+            (best_slot < 0 || candidate.generation > best_hdr.generation)) {
+            best_slot = static_cast<int>(s);
+            best_hdr = candidate;
+        }
+    }
+    if (best_slot < 0)
+        return false;
+    ActiveCatalog loaded{};
+    if (!load_active_from_slot(static_cast<unsigned>(best_slot), best_hdr, loaded))
+        return false;
     active = loaded;
     state.mounted = true;
-    state.capacity_reached = header.current != 0;
+    state.capacity_reached = best_hdr.capacity_reached != 0;
     state.scan_found = state.track_count = active.count;
     ++state.catalog_generation;
     ++state.sorting_generation;
     library_restored = true;
     load_catalog_state();
+
+    // Fast metadata-only directory walk to detect any files/folders added,
+    // removed, renamed, or modified while powered off or over USB.
+    uint32_t cur_xor = 0, cur_sum = 0, cur_count = 0;
+    if (compute_sd_fingerprint(cur_xor, cur_sum, cur_count)) {
+        if (best_hdr.sd_fp_magic != kSdFpMagic ||
+            best_hdr.sd_fp_xor != cur_xor ||
+            best_hdr.sd_fp_sum != cur_sum ||
+            best_hdr.sd_fp_count != cur_count) {
+            sd_changed_on_boot = true;
+        }
+    }
+    return true;
+}
+
+bool flush_scan_tracks()
+{
+    if (!scan.write_buf_used)
+        return true;
+    const size_t bytes = scan.write_buf_used * sizeof(DiskTrack);
+    const bool ok = denver::write_exact(scan.file, scan.arena->write_buf, bytes);
+    scan.write_buf_used = 0;
+    return ok;
+}
+
+int compare_sort_keys(const void *left, const void *right)
+{
+    const auto &a = *static_cast<const SortKey *>(left);
+    const auto &b = *static_cast<const SortKey *>(right);
+    const int cmp = memcmp(a.prefix, b.prefix, sizeof(a.prefix));
+    if (cmp) return cmp;
+    return a.index < b.index ? -1 : (a.index > b.index ? 1 : 0);
+}
+
+static const DiskGroup *g_sort_groups;
+static const uint16_t *g_sort_pool_idx;
+int compare_group_pool_index(const void *left, const void *right)
+{
+    const uint16_t a = *static_cast<const uint16_t *>(left);
+    const uint16_t b = *static_cast<const uint16_t *>(right);
+    return compare_text(g_sort_groups[g_sort_pool_idx[a]].name,
+                        g_sort_groups[g_sort_pool_idx[b]].name);
+}
+
+bool finalize_scan_db(DbHeader &out_hdr)
+{
+    if (!scan.arena || !flush_scan_tracks())
+        return false;
+
+    ScanArena &arena = *scan.arena;
+    DbHeader hdr{};
+    memcpy(hdr.magic, db_magic, sizeof(db_magic));
+    hdr.version = db_version;
+    hdr.generation = active.valid ? active.hdr.generation + 1 : 1;
+    hdr.track_count = static_cast<uint32_t>(scan.count);
+    for (unsigned k = 0; k < group_kinds; ++k)
+        hdr.group_counts[k] = static_cast<uint16_t>(scan.group_counts[k]);
+    hdr.folder_count = static_cast<uint16_t>(scan.folder_count);
+    hdr.playlist_file_count = static_cast<uint16_t>(scan.playlist_file_count);
+    hdr.capacity_reached = state.capacity_reached ? 1 : 0;
+    hdr.tracks_offset = sizeof(DbHeader);
+
+    // Reuse arena.write_buf (4 KiB = 2048 uint16_t) for chunked index writes (0 extra mallocs!).
+    uint16_t *scratch16 = reinterpret_cast<uint16_t *>(arena.write_buf);
+    constexpr size_t scratch16_cap = sizeof(arena.write_buf) / (sizeof(uint16_t));
+
+    uint32_t cursor = hdr.tracks_offset + static_cast<uint32_t>(scan.count * sizeof(DiskTrack));
+    hdr.sorted_offset = cursor;
+    if (scan.count) {
+        qsort(arena.keys, scan.count, sizeof(SortKey), compare_sort_keys);
+        for (size_t base = 0; base < scan.count; base += scratch16_cap) {
+            const size_t n = (scan.count - base < scratch16_cap) ? (scan.count - base) : scratch16_cap;
+            for (size_t i = 0; i < n; ++i)
+                scratch16[i] = arena.keys[base + i].index;
+            if (!denver::write_exact(scan.file, scratch16, n * sizeof(uint16_t)))
+                return false;
+        }
+        cursor += static_cast<uint32_t>(scan.count * sizeof(uint16_t));
+    }
+
+    // Write DiskGroups grouped sequentially by kind (Artist, Album, Genre, Year).
+    hdr.groups_offset = cursor;
+    for (unsigned k = 0; k < group_kinds; ++k) {
+        for (size_t p = 0; p < scan.total_groups; ++p) {
+            if (arena.group_kind[p] != k) continue;
+            if (!denver::write_exact(scan.file, &arena.groups[p], sizeof(DiskGroup)))
+                return false;
+            cursor += sizeof(DiskGroup);
+        }
+    }
+
+    // Write sorted group_order per kind using scratch16 (first half = pool_idx, second half = order).
+    hdr.group_order_offset = cursor;
+    uint16_t *pool_idx = scratch16;
+    uint16_t *order = scratch16 + kTotalGroupPool;
+    for (unsigned k = 0; k < group_kinds; ++k) {
+        size_t n = 0;
+        for (size_t p = 0; p < scan.total_groups; ++p) {
+            if (arena.group_kind[p] == k) {
+                pool_idx[n] = static_cast<uint16_t>(p);
+                order[n] = static_cast<uint16_t>(n);
+                ++n;
+            }
+        }
+        if (!n) continue;
+        g_sort_groups = arena.groups;
+        g_sort_pool_idx = pool_idx;
+        qsort(order, n, sizeof(uint16_t), compare_group_pool_index);
+        if (!denver::write_exact(scan.file, order, n * sizeof(uint16_t)))
+            return false;
+        cursor += static_cast<uint32_t>(n * sizeof(uint16_t));
+    }
+
+    hdr.folders_offset = cursor;
+    if (scan.folder_count) {
+        const size_t bytes = scan.folder_count * sizeof(DiskPath);
+        if (!denver::write_exact(scan.file, arena.folders, bytes))
+            return false;
+        cursor += static_cast<uint32_t>(bytes);
+    }
+
+    hdr.playlist_files_offset = cursor;
+    if (scan.playlist_file_count) {
+        const size_t bytes = scan.playlist_file_count * sizeof(DiskPath);
+        if (!denver::write_exact(scan.file, arena.playlist_files, bytes))
+            return false;
+        cursor += static_cast<uint32_t>(bytes);
+    }
+
+    // Close the sequential write stream first, then reopen at offset 0 (no write-seek)
+    // to stamp the finalized DbHeader.
+    if (denver_sd_close(scan.file) != 0) {
+        scan.file = -1;
+        scan.open = false;
+        return false;
+    }
+    scan.file = -1;
+    scan.open = false;
+
+    if (compute_sd_fingerprint(hdr.sd_fp_xor, hdr.sd_fp_sum, hdr.sd_fp_count))
+        hdr.sd_fp_magic = kSdFpMagic;
+    hdr.checksum = db_header_crc(hdr);
+    const int hdr_file = denver_sd_open_state(db_files[scan.slot], 0);
+    if (hdr_file < 0 || hdr_file > 3)
+        return false;
+    const bool hdr_written = denver::write_exact(hdr_file, &hdr, sizeof(hdr));
+    const int hdr_closed = denver_sd_close(hdr_file);
+    if (!hdr_written || hdr_closed != 0)
+        return false;
+    out_hdr = hdr;
     return true;
 }
 
@@ -405,19 +918,43 @@ void end_scan(esp_err_t error)
     while (depth)
         denver_directory_close(&directories[--depth].stock);
     state.scanning = false;
+    state.scan_indexing = false;
     state.last_error = error;
     if (error != ESP_OK) {
-        discard(pending);
+        discard_scan();
         return;
     }
-    const bool had_active = active.storage != nullptr;
+    const unsigned target_slot = scan.slot;
+    DbHeader hdr{};
+    if (!finalize_scan_db(hdr)) {
+        discard_scan();
+        state.last_error = ESP_FAIL;
+        return;
+    }
+    discard_scan();
+    ActiveCatalog loaded{};
+    bool had_active = active.valid;
+    if (!load_active_from_slot(target_slot, hdr, loaded)) {
+        if (had_active) {
+            save_catalog_state();
+            discard_active(active);
+            had_active = false;
+            if (!load_active_from_slot(target_slot, hdr, loaded)) {
+                state.track_count = 0;
+                ++state.catalog_generation;
+                state.last_error = ESP_ERR_NO_MEM;
+                return;
+            }
+        } else {
+            state.last_error = ESP_ERR_NO_MEM;
+            return;
+        }
+    }
     if (had_active)
-        transfer_session_state();
-    discard(active);
-    active = pending;
-    pending = {};
-    library_dirty = true;
-    library_save_attempted = false;
+        transfer_session_state(active, loaded);
+    discard_active(active);
+    active = loaded;
+    library_restored = false;
     if (!had_active)
         load_catalog_state();
     state.track_count = active.count;
@@ -425,100 +962,36 @@ void end_scan(esp_err_t error)
     ++state.sorting_generation;
 }
 
-bool store_tag(const char *text, uint16_t &offset)
+uint16_t scan_add_group(unsigned kind, const char *name, uint16_t artist, uint16_t track_idx, uint32_t artwork_key)
 {
-    const size_t bytes = strlen(text) + 1;
-    if (bytes > name_budget - pending.name_bytes)
-        return false;
-    offset = static_cast<uint16_t>(pending.name_bytes);
-    memcpy(pending.storage->names + offset, text, bytes);
-    pending.name_bytes += bytes;
-    return true;
-}
-
-uint8_t add_group(unsigned kind, const char *name, uint8_t artist)
-{
-    if (!*name)
+    if (!scan.arena || !name || !*name)
         return 0;
-    auto *groups = pending.storage->groups[kind];
-    auto &count = pending.group_counts[kind];
-    for (unsigned i = 0; i < count; ++i) {
-        if (groups[i].artist == artist &&
-            !compare_text(pending.storage->names + groups[i].name_offset, name))
-            return static_cast<uint8_t>(i + 1);
-    }
-    uint16_t offset;
-    if (count == group_limit || !store_tag(name, offset))
-        return 0;
-    groups[count++] = {offset, artist, static_cast<uint8_t>(tag_cursor)};
-    return count;
-}
-
-void read_track_tags()
-{
-    auto &entry = pending.storage->entries[tag_cursor];
-    Track tags{};
-    const char *full_path = pending.storage->names + entry.path_offset;
-    const char *format = denver_pcm_format(full_path);
-    if (!format) {
-        denver_read_mp3_tags(full_path + sizeof(mount), tags);
-    } else if (!strcmp(format, "FLAC")) {
-        denver_read_flac_tags(full_path + sizeof(mount), tags);
-    }
-    entry.replay_gain_tenths_db = tags.replay_gain_tenths_db;
-    entry.artwork_key = tags.artwork_key;
-    const auto artist = static_cast<unsigned>(GroupKind::Artist);
-    const auto album = static_cast<unsigned>(GroupKind::Album);
-    entry.groups[artist] = add_group(artist, tags.artist, 0);
-    entry.groups[album] = add_group(album, tags.album, entry.groups[artist]);
-    if (entry.artwork_key && entry.groups[album]) {
-        auto &group = pending.storage->groups[album][entry.groups[album] - 1];
-        if (!pending.storage->entries[group.representative].artwork_key)
-            group.representative = static_cast<uint8_t>(tag_cursor);
-    }
-    entry.groups[static_cast<unsigned>(GroupKind::Genre)] =
-        add_group(static_cast<unsigned>(GroupKind::Genre), tags.genre, 0);
-    if (strlen(tags.year) >= 4 && strspn(tags.year, "0123456789") >= 4) {
-        tags.year[4] = '\0';
-        entry.groups[static_cast<unsigned>(GroupKind::Year)] =
-            add_group(static_cast<unsigned>(GroupKind::Year), tags.year, 0);
-    }
-    if (tags.title[0])
-        store_tag(tags.title, entry.title_offset);
-    ++tag_cursor;
-}
-
-int compare_index(const void *left, const void *right)
-{
-    const CatalogStorage &storage = *pending.storage;
-    const Entry &a = storage.entries[*static_cast<const uint16_t *>(left)];
-    const Entry &b = storage.entries[*static_cast<const uint16_t *>(right)];
-    const int order = compare_text(storage.names + a.title_offset, storage.names + b.title_offset);
-    return order ? order : compare_text(storage.names + a.path_offset, storage.names + b.path_offset);
-}
-
-void finish_sort()
-{
-    if (!pending.count)
-        return;
-    auto *sorted = pending.storage->sorted;
-    for (size_t i = 0; i < pending.count; ++i)
-        sorted[i] = static_cast<uint16_t>(i);
-    qsort(sorted, pending.count, sizeof(*sorted), compare_index);
-    for (unsigned kind = 0; kind < group_kinds; ++kind) {
-        auto *order = pending.storage->group_order[kind];
-        const auto *groups = pending.storage->groups[kind];
-        const auto *names = pending.storage->names;
-        for (unsigned i = 0; i < pending.group_counts[kind]; ++i) {
-            unsigned at = i;
-            while (at && compare_text(names + groups[i].name_offset,
-                                      names + groups[order[at - 1]].name_offset) < 0) {
-                order[at] = order[at - 1];
-                --at;
+    ScanArena &arena = *scan.arena;
+    for (size_t p = 0; p < scan.total_groups; ++p) {
+        if (arena.group_kind[p] == kind && arena.groups[p].artist == artist &&
+            !compare_text(arena.groups[p].name, name)) {
+            ++arena.groups[p].track_count;
+            if (artwork_key && !arena.groups[p].artwork_key) {
+                arena.groups[p].representative = track_idx;
+                arena.groups[p].artwork_key = artwork_key;
             }
-            order[at] = static_cast<uint8_t>(i);
+            return arena.group_local_id[p];
         }
     }
+    if (scan.total_groups >= kTotalGroupPool || scan.group_counts[kind] >= group_limit)
+        return 0;
+    const size_t p = scan.total_groups++;
+    const uint16_t local_id = static_cast<uint16_t>(++scan.group_counts[kind]);
+    arena.group_kind[p] = static_cast<uint8_t>(kind);
+    arena.group_local_id[p] = local_id;
+    DiskGroup &g = arena.groups[p];
+    g = {};
+    copy_str(g.name, sizeof(g.name), name);
+    g.artist = artist;
+    g.representative = track_idx;
+    g.track_count = 1;
+    g.artwork_key = artwork_key;
+    return local_id;
 }
 
 bool mp3_name(const char *name)
@@ -550,48 +1023,88 @@ bool text_name(const char *name)
                       !compare_text(suffix, ".json") || !compare_text(suffix, ".cfg"));
 }
 
-void add_browser_path(const denver_dir_entry &entry, uint16_t *paths, size_t &count, size_t limit)
+void scan_add_browser_path(const denver_dir_entry &entry, DiskPath *list, size_t &count, size_t limit)
 {
-    const size_t path_bytes = strlen(path) + 1;
-    const size_t available = name_budget - pending.name_bytes;
-    if (count == limit || path_bytes >= available) {
+    if (count >= limit) {
         state.capacity_reached = true;
         return;
     }
+    DiskPath &item = list[count++];
+    item = {};
+    copy_str(item.path, sizeof(item.path), path);
     char name[kMaxName];
     denver_directory_display_name(&entry, name, sizeof(name));
-    if (!strcmp(name, entry.short_name) || strlen(name) >= available - path_bytes)
-        name[0] = '\0';
-    char *saved = pending.storage->names + pending.name_bytes;
-    paths[count++] = static_cast<uint16_t>(pending.name_bytes);
-    memcpy(saved, path, path_bytes);
-    strcpy(saved + path_bytes, name);
-    pending.name_bytes += path_bytes + strlen(name) + 1;
+    if (strcmp(name, entry.short_name) != 0)
+        copy_str(item.display, sizeof(item.display), name);
 }
 
-void add_entry(const denver_dir_entry &file, const char *full_path)
+void scan_add_entry(const denver_dir_entry &file, const char *full_path)
 {
-    char title[kMaxName];
-    denver_directory_display_name(&file, title, sizeof(title));
-    size_t length = strlen(title);
-    if (mp3_name(title) || denver_pcm_format(title))
-        length = strrchr(title, '.') - title;
-    const size_t path_bytes = strlen(full_path) + 1;
-    const size_t bytes = path_bytes + length + 1;
-    if (pending.count == kMaxTracks || bytes > name_budget - pending.name_bytes) {
+    if (!scan.arena || scan.count >= kMaxTracks) {
         state.capacity_reached = true;
         return;
     }
-    char *saved_path = pending.storage->names + pending.name_bytes;
-    char *saved_title = saved_path + path_bytes;
-    memcpy(saved_path, full_path, path_bytes);
-    memcpy(saved_title, title, length);
-    saved_title[length] = '\0';
-    pending.storage->entries[pending.count++] = {0, file.size, 0,
-        static_cast<uint16_t>(pending.name_bytes),
-        static_cast<uint16_t>(pending.name_bytes + path_bytes), false, 0, 0, {}};
-    pending.name_bytes += bytes;
-    state.scan_found = pending.count;
+    ScanArena &arena = *scan.arena;
+
+    char stem[kMaxName];
+    denver_directory_display_name(&file, stem, sizeof(stem));
+    size_t stem_len = strlen(stem);
+    if (mp3_name(stem) || denver_pcm_format(stem))
+        stem_len = static_cast<size_t>(strrchr(stem, '.') - stem);
+    stem[stem_len] = '\0';
+
+    DiskTrack &rec = arena.scratch_rec;
+    Track &tags = arena.scratch_tags;
+    rec = {};
+    tags = {};
+    copy_str(rec.path, sizeof(rec.path), full_path);
+    copy_str(rec.stem, sizeof(rec.stem), stem);
+    copy_str(rec.title, sizeof(rec.title), stem);
+    rec.bytes = file.size;
+
+    // Read tags immediately in the single pass so DiskTrack is written once.
+    const char *format = denver_pcm_format(full_path);
+    if (!format || !strcmp(format, "AAC")) {
+        denver_read_mp3_tags(full_path + sizeof(mount), tags);
+    } else if (!strcmp(format, "FLAC")) {
+        denver_read_flac_tags(full_path + sizeof(mount), tags);
+    }
+    if (tags.title[0]) copy_str(rec.title, sizeof(rec.title), tags.title);
+    if (tags.artist[0]) copy_str(rec.artist, sizeof(rec.artist), tags.artist);
+    if (tags.album[0]) copy_str(rec.album, sizeof(rec.album), tags.album);
+    if (tags.genre[0]) copy_str(rec.genre, sizeof(rec.genre), tags.genre);
+    if (strlen(tags.year) >= 4 && strspn(tags.year, "0123456789") >= 4) {
+        tags.year[4] = '\0';
+        copy_str(rec.year, sizeof(rec.year), tags.year);
+    }
+    rec.artwork_key = tags.artwork_key;
+    rec.replay_gain_tenths_db = tags.replay_gain_tenths_db;
+
+    const uint16_t track_idx = static_cast<uint16_t>(scan.count);
+    const unsigned kArtist = static_cast<unsigned>(GroupKind::Artist);
+    const unsigned kAlbum = static_cast<unsigned>(GroupKind::Album);
+    const unsigned kGenre = static_cast<unsigned>(GroupKind::Genre);
+    const unsigned kYear = static_cast<unsigned>(GroupKind::Year);
+    rec.groups[kArtist] = scan_add_group(kArtist, rec.artist, 0, track_idx, rec.artwork_key);
+    rec.groups[kAlbum] = scan_add_group(kAlbum, rec.album, rec.groups[kArtist], track_idx, rec.artwork_key);
+    rec.groups[kGenre] = scan_add_group(kGenre, rec.genre, 0, track_idx, rec.artwork_key);
+    rec.groups[kYear] = scan_add_group(kYear, rec.year, 0, track_idx, rec.artwork_key);
+
+    SortKey &sk = arena.keys[scan.count];
+    memset(sk.prefix, 0, sizeof(sk.prefix));
+    for (size_t i = 0; i < sizeof(sk.prefix) && rec.title[i]; ++i)
+        sk.prefix[i] = fold(rec.title[i]);
+    sk.index = track_idx;
+
+    arena.write_buf[scan.write_buf_used++] = rec;
+    ++scan.count;
+    state.scan_found = scan.count;
+    if (scan.write_buf_used == kBankTracks) {
+        if (!flush_scan_tracks()) {
+            end_scan(ESP_FAIL);
+            return;
+        }
+    }
 }
 
 void scan_step()
@@ -621,34 +1134,39 @@ void scan_step()
     path[base] = '/';
     memcpy(path + base + 1, file.short_name, length + 1);
     if (file.attributes & DENVER_SD_DIRECTORY) {
+        if (depth == 1 && !compare_text(file.short_name, "LYRA"))
+            return;
         if (depth == depth_limit) {
             state.capacity_reached = true;
             return;
         }
         Directory &child = directories[depth];
-        if (denver_directory_open(&child.stock, path + sizeof(mount)) != 0) {
-            end_scan(ESP_FAIL);
+        if (denver_directory_open(&child.stock, path + sizeof(mount)) != 0)
             return;
-        }
         child.path_length = base + 1 + length;
-        add_browser_path(file, pending.storage->folders, pending.folder_count, folder_limit);
+        scan_add_browser_path(file, scan.arena->folders, scan.folder_count, kFolderLimit);
         ++depth;
         return;
     }
     if ((mp3_name(file.short_name) || denver_pcm_format(file.short_name)) && file.size >= 4096)
-        add_entry(file, path);
+        scan_add_entry(file, path);
     else if (playlist_name(file.name) || playlist_name(file.short_name))
-        add_browser_path(file, pending.storage->playlist_files, pending.playlist_file_count, playlist_file_limit);
+        scan_add_browser_path(file, scan.arena->playlist_files, scan.playlist_file_count, kPlaylistFileLimit);
 }
 }  // namespace
 
 esp_err_t init()
 {
     state.artwork_size = kDefaultArtworkSize;
-    if (restore_library()) return ESP_OK;
-    const esp_err_t result = start_scan();
-    // A missing card is a usable GUI state. The user can rescan after inserting it.
-    return result == ESP_ERR_NOT_FOUND ? ESP_OK : result;
+    sd_changed_on_boot = false;
+    if (restore_library()) {
+        if (sd_changed_on_boot)
+            start_scan();
+        return ESP_OK;
+    }
+    start_scan();
+    // Always let the GUI start even if the card is missing or scan failed.
+    return ESP_OK;
 }
 
 esp_err_t start_scan()
@@ -660,18 +1178,39 @@ esp_err_t start_scan()
         state.last_error = ESP_ERR_NOT_FOUND;
         return state.last_error;
     }
-    // Reserve the catalog in one block before LVGL builds its first screen.
-    // Small per-file allocations leave too little contiguous room for MP3.
-    pending.storage = static_cast<CatalogStorage *>(calloc(1, sizeof(CatalogStorage)));
-    if (!pending.storage) {
+    discard_scan();
+    scan.slot = (active.valid && active.slot == 0) ? 1 : 0;
+    scan.arena = static_cast<ScanArena *>(calloc(1, sizeof(ScanArena)));
+    bool discarded_active = false;
+    if (!scan.arena && active.valid) {
+        // Free the existing catalog first if the OS heap is tight during a manual rescan.
+        save_catalog_state();
+        discard_active(active);
+        discarded_active = true;
+        scan.arena = static_cast<ScanArena *>(calloc(1, sizeof(ScanArena)));
+    }
+    if (!scan.arena || !open_db_write(scan.slot, scan.file)) {
+        const esp_err_t err = !scan.arena ? ESP_ERR_NO_MEM : ESP_FAIL;
+        discard_scan();
         denver_directory_close(&directories[0].stock);
-        state.last_error = ESP_ERR_NO_MEM;
+        if (discarded_active) {
+            state.track_count = 0;
+            ++state.catalog_generation;
+        }
+        state.last_error = err;
+        return state.last_error;
+    }
+    scan.open = true;
+    DbHeader blank{};
+    if (!denver::write_exact(scan.file, &blank, sizeof(blank))) {
+        discard_scan();
+        denver_directory_close(&directories[0].stock);
+        state.last_error = ESP_FAIL;
         return state.last_error;
     }
     memcpy(path, mount, sizeof(mount));
     directories[0].path_length = sizeof(mount) - 1;
     depth = 1;
-    tag_cursor = 0;
     state.mounted = true;
     state.scanning = true;
     state.scan_indexing = false;
@@ -694,31 +1233,27 @@ void poll_denver()
     last_step_ms = now;
 
     if (depth) {
-        for (unsigned i = 0; depth && i < steps_per_poll; ++i)
+        for (unsigned i = 0; depth && state.scanning && i < steps_per_poll; ++i)
             scan_step();
         return;
     }
-    if (tag_cursor < pending.count) {
-        read_track_tags();
-        return;
-    }
-    if (tag_cursor == pending.count) {
-        finish_sort();
-        state.scan_indexing = false;
+    if (state.scanning)
         end_scan(ESP_OK);
-    }
 }
 
 esp_err_t shutdown(uint32_t)
 {
     end_scan(ESP_ERR_INVALID_STATE);
     clear_session_playlists();
-    discard(active);
+    discard_active(active);
+    free(search_indices);
+    search_indices = nullptr;
+    search_indices_cap = 0;
     free(direct_tracks);
     direct_tracks = nullptr;
     direct_count = direct_bytes = 0;
     catalog_dirty = false;
-    library_dirty = library_restored = library_save_attempted = false;
+    library_restored = false;
     state = {};
     return ESP_OK;
 }
@@ -728,8 +1263,10 @@ size_t track_count() { return active.count; }
 
 const char *denver_track_path(size_t index)
 {
-    if (index < active.count)
-        return active.storage->names + active.storage->entries[index].path_offset;
+    if (index < active.count) {
+        const DiskTrack *rec = load_track_record(active, index);
+        return rec ? rec->path : nullptr;
+    }
     if (index >= kMaxTracks && index - kMaxTracks < direct_count)
         return direct_tracks->names + direct_tracks->paths[index - kMaxTracks];
     return nullptr;
@@ -737,29 +1274,41 @@ const char *denver_track_path(size_t index)
 
 const char *denver_track_filename_stem(size_t index)
 {
-    // The scan stores the original filename stem directly after the openable path.
-    // The tag pass may redirect title_offset to the metadata title.
     if (index >= active.count) return nullptr;
-    const char *file_path = denver_track_path(index);
-    return file_path + strlen(file_path) + 1;
+    const DiskTrack *rec = load_track_record(active, index);
+    return rec && rec->stem[0] ? rec->stem : nullptr;
 }
 
-const char *denver_browser_name(const char *path, bool directory)
+const char *denver_browser_name(const char *target_path, bool directory)
 {
-    if (active.storage) {
-        const auto &storage = *active.storage;
-        const uint16_t *paths = directory ? storage.folders : storage.playlist_files;
-        const size_t count = directory ? active.folder_count : active.playlist_file_count;
-        for (size_t i = 0; i < count; ++i) {
-            const char *saved = storage.names + paths[i];
-            if (strcmp(path, saved)) continue;
-            const char *label = saved + strlen(saved) + 1;
-            if (*label) return label;
-            break;
+    static char cached_name[kMaxName];
+    if (active.valid) {
+        const size_t count = directory ? active.hdr.folder_count : active.hdr.playlist_file_count;
+        const uint32_t offset = directory ? active.hdr.folders_offset : active.hdr.playlist_files_offset;
+        if (count) {
+            const int file = denver_sd_open_metadata(db_files[active.slot]);
+            if (file >= 0 && file <= 3) {
+                bool found = false;
+                if (denver_sd_seek(file, static_cast<int32_t>(offset)) == static_cast<int32_t>(offset)) {
+                    for (size_t i = 0; i < count; ++i) {
+                        DiskPath item{};
+                        if (!denver::read_exact(file, &item, sizeof(item))) break;
+                        if (strcmp(target_path, item.path) == 0) {
+                            if (item.display[0]) {
+                                copy_str(cached_name, sizeof(cached_name), item.display);
+                                found = true;
+                            }
+                            break;
+                        }
+                    }
+                }
+                denver_sd_close(file);
+                if (found) return cached_name;
+            }
         }
     }
-    const char *basename = strrchr(path, '/');
-    return basename ? basename + 1 : path;
+    const char *basename = strrchr(target_path, '/');
+    return basename ? basename + 1 : target_path;
 }
 
 bool track_at(size_t index, Track *track)
@@ -770,7 +1319,7 @@ bool track_at(size_t index, Track *track)
         strcpy(track->path, direct_tracks->names + direct_tracks->paths[direct]);
         const char *filename = strrchr(track->path, '/') + 1;
         const char *suffix = strrchr(filename, '.');
-        if (suffix) memcpy(track->title, filename, suffix - filename);
+        if (suffix) memcpy(track->title, filename, static_cast<size_t>(suffix - filename));
         const char *format = denver_pcm_format(filename);
         strcpy(track->format, format ? format : "MP3");
         track->size_bytes = direct_tracks->sizes[direct];
@@ -778,27 +1327,25 @@ bool track_at(size_t index, Track *track)
     }
     if (!track || index >= active.count)
         return false;
-    const Entry &entry = active.storage->entries[index];
+    const DiskTrack *rec = load_track_record(active, index);
+    if (!rec)
+        return false;
     *track = {};
-    strcpy(track->path, active.storage->names + entry.path_offset);
-    strcpy(track->title, active.storage->names + entry.title_offset);
-    char *fields[] = {track->artist, track->album, track->genre, track->year};
-    for (unsigned kind = 0; kind < group_kinds; ++kind) {
-        if (entry.groups[kind]) {
-            const auto &group = active.storage->groups[kind][entry.groups[kind] - 1];
-            strcpy(fields[kind], active.storage->names + group.name_offset);
-        }
-    }
+    copy_str(track->path, sizeof(track->path), rec->path);
+    copy_str(track->title, sizeof(track->title), rec->title);
+    copy_str(track->artist, sizeof(track->artist), rec->artist);
+    copy_str(track->album, sizeof(track->album), rec->album);
+    copy_str(track->genre, sizeof(track->genre), rec->genre);
+    copy_str(track->year, sizeof(track->year), rec->year);
     const char *format = denver_pcm_format(track->path);
     strcpy(track->format, format ? format : "MP3");
-    track->size_bytes = entry.bytes;
-    track->replay_gain_tenths_db = entry.replay_gain_tenths_db;
-    track->artwork_key = entry.artwork_key;
-    const auto album_kind = static_cast<unsigned>(GroupKind::Album);
-    const unsigned album = entry.groups[album_kind];
+    track->size_bytes = rec->bytes;
+    track->replay_gain_tenths_db = rec->replay_gain_tenths_db;
+    track->artwork_key = rec->artwork_key;
+    const unsigned album = rec->groups[static_cast<unsigned>(GroupKind::Album)];
     if (!track->artwork_key && album) {
-        const auto &group = active.storage->groups[album_kind][album - 1];
-        track->artwork_key = active.storage->entries[group.representative].artwork_key;
+        const DiskGroup *g = load_group_record(active, static_cast<unsigned>(GroupKind::Album), album - 1);
+        if (g) track->artwork_key = g->artwork_key;
     }
     return true;
 }
@@ -806,7 +1353,7 @@ bool track_at(size_t index, Track *track)
 size_t group_count(GroupKind kind)
 {
     const unsigned key = static_cast<unsigned>(kind);
-    return key < group_kinds ? active.group_counts[key] : 0;
+    return (active.valid && key < group_kinds) ? active.hdr.group_counts[key] : 0;
 }
 
 bool group_at(GroupKind kind, size_t index, Group *group)
@@ -814,35 +1361,38 @@ bool group_at(GroupKind kind, size_t index, Group *group)
     if (!group || index >= group_count(kind))
         return false;
     const unsigned key = static_cast<unsigned>(kind);
-    const auto &entry = active.storage->groups[key][index];
+    const DiskGroup *entry = load_group_record(active, key, index);
+    if (!entry)
+        return false;
     *group = {};
-    strcpy(group->name, active.storage->names + entry.name_offset);
-    group->representative_track = entry.representative;
-    for (size_t i = 0; i < active.count; ++i)
-        group->track_count += active.storage->entries[i].groups[key] == index + 1;
+    copy_str(group->name, sizeof(group->name), entry->name);
+    group->representative_track = entry->representative;
+    group->track_count = entry->track_count;
     return true;
 }
 
 bool sorted_group_index_at(SortSection section, size_t index, size_t *group_index)
 {
-    if (!group_index || (section != SortSection::Artists && section != SortSection::Albums))
+    if (!group_index || !active.group_order ||
+        (section != SortSection::Artists && section != SortSection::Albums))
         return false;
     const GroupKind kind = section == SortSection::Artists ? GroupKind::Artist : GroupKind::Album;
     if (index >= group_count(kind))
         return false;
-    *group_index = active.storage->group_order[static_cast<unsigned>(kind)][index];
+    const unsigned key = static_cast<unsigned>(kind);
+    *group_index = active.group_order[group_base_offset(active.hdr.group_counts, key) + index];
     return true;
 }
 
 size_t group_tracks(GroupKind kind, size_t index, size_t offset, size_t *indices, size_t capacity)
 {
-    if (!indices || index >= group_count(kind))
+    if (!indices || !active.valid || index >= group_count(kind))
         return 0;
     const unsigned key = static_cast<unsigned>(kind);
     size_t written = 0;
     for (size_t i = 0; i < active.count && written < capacity; ++i) {
-        const size_t track = active.storage->sorted[i];
-        if (active.storage->entries[track].groups[key] == index + 1) {
+        const size_t track = active.sorted[i];
+        if (active.meta[track].groups[key] == index + 1) {
             if (offset) --offset;
             else indices[written++] = track;
         }
@@ -852,13 +1402,14 @@ size_t group_tracks(GroupKind kind, size_t index, size_t offset, size_t *indices
 
 static size_t artist_albums(size_t artist, size_t offset, size_t *result)
 {
-    if (artist >= group_count(GroupKind::Artist))
+    if (!active.valid || !active.album_artist || artist >= group_count(GroupKind::Artist))
         return 0;
     const unsigned key = static_cast<unsigned>(GroupKind::Album);
+    const size_t base = group_base_offset(active.hdr.group_counts, key);
     size_t count = 0;
-    for (size_t i = 0; i < active.group_counts[key]; ++i) {
-        const size_t album = active.storage->group_order[key][i];
-        if (active.storage->groups[key][album].artist == artist + 1) {
+    for (size_t i = 0; i < active.hdr.group_counts[key]; ++i) {
+        const size_t album = active.group_order[base + i];
+        if (active.album_artist[album] == artist + 1) {
             if (result && count == offset)
                 *result = album;
             ++count;
@@ -876,9 +1427,9 @@ bool artist_album_at(size_t artist, size_t offset, size_t *album)
 
 bool sorted_track_at(size_t index, size_t *track_index)
 {
-    if (!track_index || index >= active.count)
+    if (!track_index || !active.sorted || index >= active.count)
         return false;
-    *track_index = active.storage->sorted[index];
+    *track_index = active.sorted[index];
     return true;
 }
 
@@ -976,7 +1527,7 @@ static bool find_lyrics_sidecar(const char *relative, char *out, size_t capacity
     char path[kMaxPath];
     const char *aliases[] = {lrc_alias, text_alias};
     for (const char *alias : aliases) {
-        if (!*alias || strlen(folder) + strlen(alias) + 1 >= sizeof(path)) continue;
+        if (!*alias || strlen(folder) + (*folder ? 1u : 0u) + strlen(alias) >= sizeof(path)) continue;
         snprintf(path, sizeof(path), "%s%s%s", folder, *folder ? "/" : "", alias);
         if (read_lyrics_file(path, out, capacity, source,
                              alias == lrc_alias ? LyricsSource::Lrc : LyricsSource::Text)) return true;
@@ -1042,110 +1593,37 @@ bool load_lyrics(const Track &track, char *out, size_t capacity, LyricsSource *s
     return load_lyrics_uncached(track, out, capacity, source);
 }
 
-uint32_t track_play_count(size_t index)
+uint32_t track_play_count(size_t)
 {
-    return index < active.count ? active.storage->entries[index].plays : 0;
+    return 0;
 }
 
 esp_err_t record_track_play(size_t index)
 {
-    if (index >= active.count)
-        return ESP_ERR_NOT_FOUND;
-    Entry &played = active.storage->entries[index];
-    const unsigned old_rank = played.recent_rank ? played.recent_rank : kMaxTracks + 1;
-    for (size_t i = 0; i < active.count; ++i) {
-        Entry &entry = active.storage->entries[i];
-        if (entry.recent_rank && entry.recent_rank < old_rank)
-            ++entry.recent_rank;
-    }
-    played.recent_rank = 1;
-    if (played.plays != UINT32_MAX)
-        ++played.plays;
-    catalog_dirty = true;
-    return ESP_OK;
+    return (active.meta && index < active.count) ? ESP_OK : ESP_ERR_NOT_FOUND;
 }
 
-namespace {
-bool smart_match(SmartPlaylistKind kind, const Entry &entry)
+size_t smart_playlist_track_count(SmartPlaylistKind)
 {
-    switch (kind) {
-        case SmartPlaylistKind::RecentlyAdded: return true;
-        case SmartPlaylistKind::RecentlyPlayed:
-        case SmartPlaylistKind::MostPlayed: return entry.plays != 0;
-        case SmartPlaylistKind::NeverPlayed: return entry.plays == 0;
-        default: return false;
-    }
+    return 0;
 }
 
-int compare_recent(const void *left, const void *right)
+size_t smart_playlist_tracks(SmartPlaylistKind, size_t, size_t *, size_t)
 {
-    const Entry *entries = active.storage->entries;
-    return int(entries[*static_cast<const uint16_t *>(left)].recent_rank) -
-           int(entries[*static_cast<const uint16_t *>(right)].recent_rank);
+    return 0;
 }
 
-int compare_plays(const void *left, const void *right)
+size_t smart_playlist_count() { return 0; }
+
+bool smart_playlist_at(size_t, SmartPlaylist *)
 {
-    const Entry *entries = active.storage->entries;
-    const uint32_t a = entries[*static_cast<const uint16_t *>(left)].plays;
-    const uint32_t b = entries[*static_cast<const uint16_t *>(right)].plays;
-    if (a == b)
-        return compare_recent(left, right);
-    return a > b ? -1 : 1;
-}
-}
-
-size_t smart_playlist_track_count(SmartPlaylistKind kind)
-{
-    size_t count = 0;
-    for (size_t i = 0; i < active.count; ++i)
-        count += smart_match(kind, active.storage->entries[i]);
-    return count;
-}
-
-size_t smart_playlist_tracks(SmartPlaylistKind kind, size_t offset,
-                             size_t *indices, size_t capacity)
-{
-    if (!indices || !capacity)
-        return 0;
-    uint16_t matches[kMaxTracks];
-    size_t count = 0;
-    for (size_t i = active.count; i > 0; --i) {
-        if (smart_match(kind, active.storage->entries[i - 1]))
-            matches[count++] = static_cast<uint16_t>(i - 1);
-    }
-    if (kind == SmartPlaylistKind::RecentlyPlayed || kind == SmartPlaylistKind::MostPlayed)
-        qsort(matches, count, sizeof(matches[0]),
-              kind == SmartPlaylistKind::RecentlyPlayed ? compare_recent : compare_plays);
-    size_t written = 0;
-    while (offset < count && written < capacity)
-        indices[written++] = matches[offset++];
-    return written;
-}
-
-size_t smart_playlist_count() { return static_cast<size_t>(SmartPlaylistKind::Count); }
-
-bool smart_playlist_at(size_t index, SmartPlaylist *playlist)
-{
-    if (!playlist || index >= smart_playlist_count())
-        return false;
-    const auto kind = static_cast<SmartPlaylistKind>(index);
-    *playlist = {kind, smart_playlist_track_count(kind)};
-    return true;
+    return false;
 }
 
 namespace {
 bool indexed_path(const char *name, size_t *track_index)
 {
-    if (!name || !track_index)
-        return false;
-    for (size_t i = 0; i < active.count; ++i) {
-        if (compare_text(name, active.storage->names + active.storage->entries[i].path_offset) == 0) {
-            *track_index = i;
-            return true;
-        }
-    }
-    return false;
+    return find_catalog_path(active, name, track_index);
 }
 
 bool short_fat_path(const char *name, char *absolute, uint32_t *bytes)
@@ -1225,7 +1703,7 @@ bool resolve_audio_path(const char *name, size_t *track_index)
         }
     }
     const size_t path_bytes = strlen(alias) + 1;
-    if (direct_count == kMaxTracks || path_bytes > direct_name_budget - direct_bytes)
+    if (direct_count == kMaxDirectTracks || path_bytes > direct_name_budget - direct_bytes)
         return false;
     if (!direct_tracks)
         direct_tracks = static_cast<DirectTracks *>(malloc(sizeof(DirectTracks)));
@@ -1262,15 +1740,27 @@ size_t child_folders(const char *folder, size_t offset, char names[][kMaxName],
                      size_t capacity, size_t *total)
 {
     if (total) *total = 0;
-    if (!folder || strncmp(folder, mount, sizeof(mount) - 1) ||
+    if (!active.valid || !folder || strncmp(folder, mount, sizeof(mount) - 1) ||
         (folder[sizeof(mount) - 1] != '/' && folder[sizeof(mount) - 1] != '\0'))
         return 0;
     size_t found = 0;
     size_t written = 0;
-    for (size_t i = 0; i < active.folder_count; ++i) {
-        const char *child = child_path(folder, active.storage->names + active.storage->folders[i]);
-        if (child && !strchr(child, '/') && found++ >= offset && names && written < capacity)
-            strcpy(names[written++], child);
+    if (active.hdr.folder_count) {
+        const int file = denver_sd_open_metadata(db_files[active.slot]);
+        if (file >= 0 && file <= 3) {
+            if (denver_sd_seek(file, static_cast<int32_t>(active.hdr.folders_offset)) ==
+                static_cast<int32_t>(active.hdr.folders_offset)) {
+                for (size_t i = 0; i < active.hdr.folder_count; ++i) {
+                    if (i % 16 == 0) lyra_denver_audio_poll();
+                    DiskPath item{};
+                    if (!denver::read_exact(file, &item, sizeof(item))) break;
+                    const char *child = child_path(folder, item.path);
+                    if (child && !strchr(child, '/') && found++ >= offset && names && written < capacity)
+                        copy_str(names[written++], kMaxName, child);
+                }
+            }
+            denver_sd_close(file);
+        }
     }
     if (total) *total = found;
     return written;
@@ -1281,10 +1771,26 @@ size_t folder_tracks(const char *folder, size_t offset, size_t *indices,
 {
     size_t found = 0;
     size_t written = 0;
-    for (size_t i = 0; i < active.count; ++i) {
-        const char *child = child_path(folder, active.storage->names + active.storage->entries[i].path_offset);
-        if (child && !strchr(child, '/') && found++ >= offset && indices && written < capacity)
-            indices[written++] = i;
+    if (active.valid && active.count && active.track_banks) {
+        const int file = denver_sd_open_metadata(db_files[active.slot]);
+        if (file >= 0 && file <= 3) {
+            if (denver_sd_seek(file, static_cast<int32_t>(active.hdr.tracks_offset)) ==
+                static_cast<int32_t>(active.hdr.tracks_offset)) {
+                active.track_banks[0].valid = false;
+                for (size_t base = 0; base < active.count; base += kBankTracks) {
+                    lyra_denver_audio_poll();
+                    const size_t n = (active.count - base < kBankTracks) ? (active.count - base) : kBankTracks;
+                    if (!denver::read_exact(file, active.track_banks[0].items, n * sizeof(DiskTrack)))
+                        break;
+                    for (size_t i = 0; i < n; ++i) {
+                        const char *child = child_path(folder, active.track_banks[0].items[i].path);
+                        if (child && !strchr(child, '/') && found++ >= offset && indices && written < capacity)
+                            indices[written++] = base + i;
+                    }
+                }
+            }
+            denver_sd_close(file);
+        }
     }
     if (total) *total = found;
     return written;
@@ -1295,20 +1801,42 @@ size_t folder_files(const char *folder, size_t offset, FolderFile *files,
 {
     size_t found = 0;
     size_t written = 0;
-    for (size_t i = 0; i < active.count; ++i) {
-        const char *filename = active.storage->names + active.storage->entries[i].path_offset;
-        const char *child = child_path(folder, filename);
-        if (child && !strchr(child, '/') && found++ >= offset && files && written < capacity) {
-            strcpy(files[written].path, filename);
-            files[written++].kind = FileKind::Audio;
-        }
-    }
-    for (size_t i = 0; i < active.playlist_file_count; ++i) {
-        const char *filename = active.storage->names + active.storage->playlist_files[i];
-        const char *child = child_path(folder, filename);
-        if (child && !strchr(child, '/') && found++ >= offset && files && written < capacity) {
-            strcpy(files[written].path, filename);
-            files[written++].kind = FileKind::Playlist;
+    if (active.valid && active.count && active.track_banks) {
+        const int file = denver_sd_open_metadata(db_files[active.slot]);
+        if (file >= 0 && file <= 3) {
+            if (denver_sd_seek(file, static_cast<int32_t>(active.hdr.tracks_offset)) ==
+                static_cast<int32_t>(active.hdr.tracks_offset)) {
+                active.track_banks[0].valid = false;
+                for (size_t base = 0; base < active.count; base += kBankTracks) {
+                    lyra_denver_audio_poll();
+                    const size_t n = (active.count - base < kBankTracks) ? (active.count - base) : kBankTracks;
+                    if (!denver::read_exact(file, active.track_banks[0].items, n * sizeof(DiskTrack)))
+                        break;
+                    for (size_t i = 0; i < n; ++i) {
+                        const char *filename = active.track_banks[0].items[i].path;
+                        const char *child = child_path(folder, filename);
+                        if (child && !strchr(child, '/') && found++ >= offset && files && written < capacity) {
+                            copy_str(files[written].path, sizeof(files[written].path), filename);
+                            files[written++].kind = FileKind::Audio;
+                        }
+                    }
+                }
+            }
+            if (active.hdr.playlist_file_count &&
+                denver_sd_seek(file, static_cast<int32_t>(active.hdr.playlist_files_offset)) ==
+                    static_cast<int32_t>(active.hdr.playlist_files_offset)) {
+                for (size_t i = 0; i < active.hdr.playlist_file_count; ++i) {
+                    if (i % 16 == 0) lyra_denver_audio_poll();
+                    DiskPath item{};
+                    if (!denver::read_exact(file, &item, sizeof(item))) break;
+                    const char *child = child_path(folder, item.path);
+                    if (child && !strchr(child, '/') && found++ >= offset && files && written < capacity) {
+                        copy_str(files[written].path, sizeof(files[written].path), item.path);
+                        files[written++].kind = FileKind::Playlist;
+                    }
+                }
+            }
+            denver_sd_close(file);
         }
     }
     if (total) *total = found;
@@ -1320,14 +1848,33 @@ bool folder_tree_tracks(const char *folder, size_t *indices, size_t capacity, si
     if (!folder || !indices || !count)
         return false;
     *count = 0;
-    for (size_t i = 0; i < active.count; ++i) {
-        if (!child_path(folder, active.storage->names + active.storage->entries[i].path_offset))
-            continue;
-        if (*count == capacity)
-            return false;
-        indices[(*count)++] = i;
+    if (!active.valid || !active.count || !active.track_banks)
+        return true;
+    const int file = denver_sd_open_metadata(db_files[active.slot]);
+    if (file < 0 || file > 3)
+        return true;
+    bool overflow = false;
+    if (denver_sd_seek(file, static_cast<int32_t>(active.hdr.tracks_offset)) ==
+        static_cast<int32_t>(active.hdr.tracks_offset)) {
+        active.track_banks[0].valid = false;
+        for (size_t base = 0; !overflow && base < active.count; base += kBankTracks) {
+            lyra_denver_audio_poll();
+            const size_t n = (active.count - base < kBankTracks) ? (active.count - base) : kBankTracks;
+            if (!denver::read_exact(file, active.track_banks[0].items, n * sizeof(DiskTrack)))
+                break;
+            for (size_t i = 0; i < n; ++i) {
+                if (!child_path(folder, active.track_banks[0].items[i].path))
+                    continue;
+                if (*count == capacity) {
+                    overflow = true;
+                    break;
+                }
+                indices[(*count)++] = base + i;
+            }
+        }
     }
-    return true;
+    denver_sd_close(file);
+    return !overflow;
 }
 
 static esp_err_t app_file_scan_error;
@@ -1353,14 +1900,19 @@ bool folder_tree_files(const char *root, FileKind kind, FolderFile **files,
     Directory dirs[kMaxScanDepth]{};
     char current_path[kMaxPath]{};
     const char *sub = root + sizeof(mount) - 1;
-    const size_t root_len = strlen(root);
+    size_t root_len = strlen(root);
     if ((*sub && *sub != '/') || root_len >= sizeof(current_path))
         return false;
+    while (root_len >= sizeof(mount) && root[root_len - 1] == '/')
+        --root_len;
     ++denver_app_scan_report[0];
     denver_app_scan_report[2] = 0;
     denver_app_scan_report[3] = 0;
     denver_app_scan_report[4] = 0;
-    const int root_result = denver_directory_open(&dirs[0].stock, sub[0] && sub[1] ? sub + 1 : "/");
+    memcpy(current_path, root, root_len);
+    current_path[root_len] = '\0';
+    const char *open_sub = root_len > sizeof(mount) - 1 ? current_path + sizeof(mount) : "/";
+    const int root_result = denver_directory_open(&dirs[0].stock, open_sub);
     denver_app_scan_report[1] = root_result;
     if (root_result != 0) {
         // FatFs FR_NOT_READY and FR_NOT_ENABLED.
@@ -1371,7 +1923,6 @@ bool folder_tree_files(const char *root, FileKind kind, FolderFile **files,
     app_file_scan_error = ESP_OK;
     FolderFile *out = nullptr;
     size_t capacity = 0;
-    memcpy(current_path, root, root_len + 1);
     dirs[0].path_length = root_len;
     unsigned scan_depth = 1;
     size_t matched = 0;
@@ -1404,6 +1955,8 @@ bool folder_tree_files(const char *root, FileKind kind, FolderFile **files,
         current_path[base] = '/';
         memcpy(current_path + base + 1, entry.short_name, len + 1);
         if (entry.attributes & DENVER_SD_DIRECTORY) {
+            if (scan_depth == 1 && !compare_text(entry.short_name, "LYRA"))
+                continue;
             if (scan_depth < kMaxScanDepth) {
                 Directory &child = dirs[scan_depth];
                 if (denver_directory_open(&child.stock, current_path + sizeof(mount)) == 0) {
@@ -1457,17 +2010,27 @@ void free_folder_tree_files(FolderFile *files)
 
 bool is_favorite(size_t index)
 {
-    return index < active.count && active.storage->entries[index].favorite;
+    return active.meta && index < active.count && active.meta[index].favorite != 0;
+}
+
+namespace {
+void save_catalog_state_if_idle()
+{
+    const auto st = lyra::audio::status();
+    if (!st.playing || st.paused)
+        save_catalog_state();
+}
 }
 
 esp_err_t set_favorite(size_t index, bool favorite)
 {
-    if (index >= active.count)
+    if (!active.meta || index >= active.count)
         return ESP_ERR_NOT_FOUND;
-    if (active.storage->entries[index].favorite != favorite) {
-        active.storage->entries[index].favorite = favorite;
+    const uint8_t val = favorite ? 1 : 0;
+    if (active.meta[index].favorite != val) {
+        active.meta[index].favorite = val;
         catalog_dirty = true;
-        save_catalog_state();
+        save_catalog_state_if_idle();
     }
     return ESP_OK;
 }
@@ -1523,11 +2086,11 @@ esp_err_t add_to_playlist(size_t playlist, size_t index)
         if (list.indices[i] == index)
             return ESP_OK;
     }
-    if (list.count == kMaxTracks)
+    if (list.count == kMaxPlaylistTracks)
         return ESP_ERR_INVALID_SIZE;
     list.indices[list.count++] = static_cast<uint16_t>(index);
     catalog_dirty = true;
-    save_catalog_state();
+    save_catalog_state_if_idle();
     return ESP_OK;
 }
 
@@ -1544,7 +2107,7 @@ esp_err_t remove_from_playlist(size_t playlist, size_t index)
             memmove(list.indices + i, list.indices + i + 1,
                     (list.count - i) * sizeof(list.indices[0]));
             catalog_dirty = true;
-            save_catalog_state();
+            save_catalog_state_if_idle();
             return ESP_OK;
         }
     }
@@ -1562,16 +2125,18 @@ esp_err_t delete_playlist(size_t playlist)
         memmove(playlists + index, playlists + index + 1,
                 (playlist_used - index) * sizeof(playlists[0]));
         catalog_dirty = true;
-        save_catalog_state();
+        save_catalog_state_if_idle();
         return ESP_OK;
     }
-    for (size_t i = 0; i < active.count; ++i) {
-        if (active.storage->entries[i].favorite) {
-            active.storage->entries[i].favorite = false;
-            catalog_dirty = true;
+    if (active.meta) {
+        for (size_t i = 0; i < active.count; ++i) {
+            if (active.meta[i].favorite) {
+                active.meta[i].favorite = 0;
+                catalog_dirty = true;
+            }
         }
     }
-    save_catalog_state();
+    save_catalog_state_if_idle();
     return ESP_OK;
 }
 
@@ -1594,7 +2159,7 @@ esp_err_t create_playlist(const char *name, size_t *created_index)
     list->count = 0;
     playlists[playlist_used++] = list;
     catalog_dirty = true;
-    save_catalog_state();
+    save_catalog_state_if_idle();
     if (created_index)
         *created_index = playlist_used;
     return ESP_OK;
@@ -1603,28 +2168,29 @@ esp_err_t create_playlist(const char *name, size_t *created_index)
 esp_err_t clear_playlists()
 {
     clear_session_playlists();
-    if (active.storage) {
+    if (active.meta) {
         for (size_t i = 0; i < active.count; ++i) {
-            active.storage->entries[i].favorite = false;
+            active.meta[i].favorite = 0;
         }
     }
     catalog_dirty = true;
-    save_catalog_state();
+    save_catalog_state_if_idle();
     return ESP_OK;
 }
 
 esp_err_t save_catalog_state()
 {
-    if (!denver_state_enabled() || !catalog_dirty || !active.storage)
+    if (!denver_state_enabled() || !catalog_dirty || !active.valid)
         return ESP_OK;
     denver::SnapshotHeader header{};
     catalog_store.initialize(header);
     header.current = static_cast<uint16_t>(playlist_used);
     for (size_t i = 0; i < active.count; ++i) {
-        const Entry &entry = active.storage->entries[i];
-        if (!entry.favorite && !entry.plays && !entry.recent_rank)
+        const TrackMeta &entry = active.meta[i];
+        if (!entry.favorite)
             continue;
-        const char *track_path = active.storage->names + entry.path_offset;
+        const char *track_path = denver_track_path(i);
+        if (!track_path) return ESP_ERR_INVALID_ARG;
         const size_t length = strlen(track_path);
         if (length <= 8 || length >= kMaxPath)
             return ESP_ERR_INVALID_ARG;
@@ -1634,14 +2200,14 @@ esp_err_t save_catalog_state()
     for (size_t list_index = 0; list_index < playlist_used; ++list_index) {
         const SessionPlaylist &list = *playlists[list_index];
         const size_t name_length = strlen(list.name);
-        if (!name_length || name_length >= kMaxName || list.count > kMaxTracks)
+        if (!name_length || name_length >= kMaxName || list.count > kMaxPlaylistTracks)
             return ESP_ERR_INVALID_ARG;
         header.payload += static_cast<uint32_t>(sizeof(SavedPlaylistHeader) + name_length);
         for (size_t i = 0; i < list.count; ++i) {
             if (list.indices[i] >= active.count)
                 return ESP_ERR_INVALID_ARG;
-            const char *track_path =
-                active.storage->names + active.storage->entries[list.indices[i]].path_offset;
+            const char *track_path = denver_track_path(list.indices[i]);
+            if (!track_path) return ESP_ERR_INVALID_ARG;
             const size_t length = strlen(track_path);
             if (length <= 8 || length >= kMaxPath)
                 return ESP_ERR_INVALID_ARG;
@@ -1650,15 +2216,16 @@ esp_err_t save_catalog_state()
     }
     uint32_t crc = denver_state_crc32(UINT32_MAX, &header, offsetof(denver::SnapshotHeader, checksum));
     for (size_t i = 0; i < active.count; ++i) {
-        const Entry &entry = active.storage->entries[i];
-        if (!entry.favorite && !entry.plays && !entry.recent_rank)
+        const TrackMeta &entry = active.meta[i];
+        if (!entry.favorite)
             continue;
-        const char *track_path = active.storage->names + entry.path_offset;
+        const char *track_path = denver_track_path(i);
+        if (!track_path) return ESP_FAIL;
         const SavedTrackState record{
             static_cast<uint8_t>(strlen(track_path)),
             static_cast<uint8_t>(entry.favorite ? 1 : 0),
-            entry.recent_rank,
-            entry.plays,
+            0,
+            0,
         };
         crc = denver_state_crc32(crc, &record, sizeof(record));
         crc = denver_state_crc32(crc, track_path, record.path_length);
@@ -1673,8 +2240,8 @@ esp_err_t save_catalog_state()
         crc = denver_state_crc32(crc, &list_header, sizeof(list_header));
         crc = denver_state_crc32(crc, list.name, list_header.name_length);
         for (size_t i = 0; i < list.count; ++i) {
-            const char *track_path =
-                active.storage->names + active.storage->entries[list.indices[i]].path_offset;
+            const char *track_path = denver_track_path(list.indices[i]);
+            if (!track_path) return ESP_FAIL;
             const uint8_t length = static_cast<uint8_t>(strlen(track_path));
             crc = denver_state_crc32(crc, &length, 1);
             crc = denver_state_crc32(crc, track_path, length);
@@ -1688,15 +2255,16 @@ esp_err_t save_catalog_state()
         return opened;
     bool written = true;
     for (size_t i = 0; written && i < active.count; ++i) {
-        const Entry &entry = active.storage->entries[i];
-        if (!entry.favorite && !entry.plays && !entry.recent_rank)
+        const TrackMeta &entry = active.meta[i];
+        if (!entry.favorite)
             continue;
-        const char *track_path = active.storage->names + entry.path_offset;
+        const char *track_path = denver_track_path(i);
+        if (!track_path) { written = false; break; }
         const SavedTrackState record{
             static_cast<uint8_t>(strlen(track_path)),
             static_cast<uint8_t>(entry.favorite ? 1 : 0),
-            entry.recent_rank,
-            entry.plays,
+            0,
+            0,
         };
         written = denver::write_exact(file, &record, sizeof(record)) &&
                   denver::write_exact(file, track_path, record.path_length);
@@ -1711,8 +2279,8 @@ esp_err_t save_catalog_state()
         written = denver::write_exact(file, &list_header, sizeof(list_header)) &&
                   denver::write_exact(file, list.name, list_header.name_length);
         for (size_t i = 0; written && i < list.count; ++i) {
-            const char *track_path =
-                active.storage->names + active.storage->entries[list.indices[i]].path_offset;
+            const char *track_path = denver_track_path(list.indices[i]);
+            if (!track_path) { written = false; break; }
             const uint8_t length = static_cast<uint8_t>(strlen(track_path));
             written = denver::write_exact(file, &length, 1) &&
                       denver::write_exact(file, track_path, length);
@@ -1727,13 +2295,14 @@ esp_err_t save_catalog_state()
 
 static size_t playlist_search_results(size_t offset, SearchResult *results, size_t capacity)
 {
+    if (!search_indices) return 0;
     size_t written = 0;
     for (size_t playlist = 0; playlist < playlist_count() && written < capacity; ++playlist) {
         const SessionPlaylist *list = playlist ? playlists[playlist - 1] : nullptr;
         const size_t count = list ? list->count : active.count;
         for (size_t i = 0; i < count && written < capacity; ++i) {
             const size_t index = list ? list->indices[i] : i;
-            if (!search_indices[index] || (!list && !is_favorite(index)))
+            if (index >= search_indices_cap || !search_indices[index] || (!list && !is_favorite(index)))
                 continue;
             if (offset) {
                 --offset;
@@ -1757,17 +2326,55 @@ esp_err_t start_search(SearchCategory category, const char *query)
     const bool songs = category == SearchCategory::Songs || playlist;
     const GroupKind kind = category == SearchCategory::Artists ? GroupKind::Artist : GroupKind::Album;
     const unsigned key = static_cast<unsigned>(kind);
-    search_state.total = songs ? active.count : group_count(kind);
-    for (size_t i = 0; i < search_state.total; ++i) {
-        const size_t index = songs ? active.storage->sorted[i] : active.storage->group_order[key][i];
-        const uint16_t name_offset = songs ? active.storage->entries[index].title_offset
-                                           : active.storage->groups[key][index].name_offset;
-        const char *name = active.storage->names + name_offset;
-        const bool matches = contains_folded(name, query);
-        if (playlist)
-            search_indices[index] = matches;
-        else if (matches)
-            search_indices[search_state.result_count++] = static_cast<uint16_t>(index);
+    const size_t total = songs ? active.count : group_count(kind);
+    search_state.total = total;
+    if (total > search_indices_cap) {
+        auto *buf = static_cast<uint16_t *>(realloc(search_indices, total * sizeof(uint16_t)));
+        if (!buf) {
+            search_state.result = ESP_ERR_NO_MEM;
+            search_state.ready = true;
+            return ESP_ERR_NO_MEM;
+        }
+        search_indices = buf;
+        search_indices_cap = total;
+    }
+    if (playlist && search_indices && total)
+        memset(search_indices, 0, total * sizeof(uint16_t));
+
+    if (songs && active.valid && active.count && active.track_banks) {
+        // Stream tracks bank-by-bank (1 open, sequential 8 KiB reads) so search
+        // across 4,096 tracks is fast and never starves audio.
+        const int file = denver_sd_open_metadata(db_files[active.slot]);
+        if (file >= 0 && file <= 3) {
+            if (denver_sd_seek(file, static_cast<int32_t>(active.hdr.tracks_offset)) ==
+                static_cast<int32_t>(active.hdr.tracks_offset)) {
+                active.track_banks[0].valid = false;
+                for (size_t base = 0; base < active.count; base += kBankTracks) {
+                    lyra_denver_audio_poll();
+                    const size_t n = (active.count - base < kBankTracks) ? (active.count - base) : kBankTracks;
+                    if (!denver::read_exact(file, active.track_banks[0].items, n * sizeof(DiskTrack)))
+                        break;
+                    for (size_t i = 0; i < n; ++i) {
+                        const size_t idx = base + i;
+                        const bool matches = contains_folded(active.track_banks[0].items[i].title, query);
+                        if (playlist)
+                            search_indices[idx] = matches ? 1 : 0;
+                        else if (matches)
+                            search_indices[search_state.result_count++] = static_cast<uint16_t>(idx);
+                    }
+                }
+            }
+            denver_sd_close(file);
+        }
+    } else if (!songs && active.valid && total) {
+        const size_t base = group_base_offset(active.hdr.group_counts, key);
+        for (size_t i = 0; i < total; ++i) {
+            if (i % 16 == 0) lyra_denver_audio_poll();
+            const size_t index = active.group_order[base + i];
+            const DiskGroup *g = load_group_record(active, key, index);
+            if (g && contains_folded(g->name, query))
+                search_indices[search_state.result_count++] = static_cast<uint16_t>(index);
+        }
     }
     if (playlist)
         search_state.result_count = playlist_search_results(0, nullptr, SIZE_MAX);
@@ -1788,7 +2395,7 @@ size_t search_results(size_t offset, SearchResult *results, size_t capacity, siz
     }
     if (total)
         *total = search_state.result_count;
-    if (!results)
+    if (!results || !search_indices)
         return 0;
     size_t written = 0;
     while (offset < search_state.result_count && written < capacity) {
@@ -1808,40 +2415,13 @@ bool lyra_denver_library_restored()
 
 bool lyra_denver_library_needs_save()
 {
-    return lyra::media::library_dirty && !lyra::media::library_save_attempted;
+    // Banked SD catalog (LYRADB0/1.DAT) is committed atomically at end of scan.
+    return false;
 }
 
 esp_err_t lyra_denver_save_library()
 {
-    using namespace lyra::media;
-    if (!denver_state_enabled() || !library_dirty || !active.storage)
-        return ESP_OK;
-
-    library_save_attempted = true;
-    const auto &data = *active.storage;
-    LibraryHeader info{static_cast<uint16_t>(active.name_bytes),
-                       static_cast<uint16_t>(active.folder_count),
-                       static_cast<uint16_t>(active.playlist_file_count), {}};
-    memcpy(info.groups, active.group_counts, sizeof(info.groups));
-    denver::SnapshotHeader header{};
-    library_store.initialize(header);
-    header.payload = library_payload;
-    header.tracks = static_cast<uint16_t>(active.count);
-    header.current = state.capacity_reached ? 1 : 0;
-    header.position_ms = library_format;
-    uint32_t crc = denver_state_crc32(UINT32_MAX, &header, offsetof(denver::SnapshotHeader, checksum));
-    crc = denver_state_crc32(crc, &info, sizeof(info));
-    header.checksum = ~denver_state_crc32(crc, &data, sizeof(data));
-
-    unsigned target;
-    int file;
-    const esp_err_t opened = library_store.begin_write(header, target, file);
-    if (opened != ESP_OK) return opened;
-    const bool written = denver::write_exact(file, &info, sizeof(info)) &&
-                         denver::write_exact(file, &data, sizeof(data));
-    const auto result = library_store.finish_write(header, target, file, written);
-    if (result == ESP_OK) library_dirty = false;
-    return result;
+    return ESP_OK;
 }
 
 void lyra_denver_catalog_poll()

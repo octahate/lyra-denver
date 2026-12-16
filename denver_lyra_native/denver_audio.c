@@ -77,7 +77,6 @@ void denver_audio_trace_refill(uint32_t started)
 
 static int file_slot = -1;
 static uint32_t previous_callback;
-static uint8_t previous_volume;
 static bool owns_decoder;
 static bool owns_output;
 static struct denver_mp3_diagnostics diagnostics;
@@ -91,12 +90,11 @@ static unsigned active_ring_frames;
 
 static unsigned output_decoded_frame(void *source, void *header, uint8_t *frame)
 {
-    if (frame) {
-        denver_spectrum_feed_pcm16((const int16_t *)(frame + 8), 576);
-    }
     return ((unsigned (*)(void *, void *, void *))(uintptr_t)MP3_DECODED_FRAME)(
         source, header, frame);
 }
+
+static bool service_decoder(bool drawing);
 
 // The stock file-backed decoder shares this six-word record with its refill routine.
 struct mp3_input {
@@ -129,6 +127,27 @@ unsigned denver_dac_gain(uint8_t volume_percent)
     return g;
 }
 
+void denver_dac_ramp(unsigned target_gain)
+{
+    if (target_gain > 90) target_gain = 90;
+    unsigned cur = *(volatile const uint8_t *)(uintptr_t)DAC_VOLUME;
+    if (cur > 90) cur = 90;
+    if (cur == target_gain) {
+        ((int (*)(unsigned))(uintptr_t)DAC_SET_VOLUME)(target_gain);
+        return;
+    }
+    while (cur != target_gain) {
+        if (cur < target_gain) {
+            cur = (target_gain - cur > 5u) ? cur + 5u : target_gain;
+        } else {
+            cur = (cur - target_gain > 5u) ? cur - 5u : target_gain;
+        }
+        ((int (*)(unsigned))(uintptr_t)DAC_SET_VOLUME)(cur);
+        // Brief ~0.5 ms settle per step to eliminate audible DAC step clicks.
+        for (volatile unsigned spin = 0; spin < 4500u; ++spin) {}
+    }
+}
+
 void denver_mp3_stop(void)
 {
     denver_spectrum_reset();
@@ -136,9 +155,9 @@ void denver_mp3_stop(void)
     has_seek_table = false;
     active_ring_frames = 0;
     if (owns_output) {
+        denver_dac_ramp(0);
         ((void (*)(void))(uintptr_t)MP3_STOP)();
         ((int (*)(uint32_t))(uintptr_t)DAC_SET_CALLBACK)(previous_callback);
-        ((int (*)(unsigned))(uintptr_t)DAC_SET_VOLUME)(previous_volume);
         ((void (*)(void))(uintptr_t)MP3_STOP)();
         owns_output = false;
     }
@@ -251,17 +270,18 @@ bool denver_mp3_start(const char *path, uint8_t volume_percent)
     // Leave room for the stock decoder's fixed allocations before sizing its PCM ring.
     const uint32_t free_bytes = denver_heap_largest_free();
     denver_mp3_start_trace.heap_bytes = free_bytes;
-    static const unsigned candidates[] = {16, 10, 8, 6, 4, 2};
+    static const unsigned candidates[] = {16, 12, 10, 8, 6, 4, 2};
     unsigned ring_frames = 0;
-    owns_decoder = true;
     for (unsigned i = 0; i < sizeof(candidates) / sizeof(candidates[0]); ++i) {
         const unsigned slots = candidates[i];
-        if (free_bytes < slots * DENVER_MP3_FRAME_BYTES) continue;
+        // Stock MP3_INIT fixed allocations: 4608 (frame) + 29920 (ctx) + 8192 (input) = 42720 B.
+        if (free_bytes < slots * DENVER_MP3_FRAME_BYTES + 43008u) continue;
         ++denver_mp3_start_trace.attempts;
         const int result = ((int (*)(unsigned, unsigned, unsigned))(uintptr_t)MP3_INIT)(
             slots, DENVER_MP3_FRAME_BYTES, MP3_INPUT_BYTES);
         denver_mp3_start_trace.init_result = (uint32_t)result;
         if (result == 0) {
+            owns_decoder = true;
             ring_frames = slots;
             break;
         }
@@ -271,26 +291,26 @@ bool denver_mp3_start(const char *path, uint8_t volume_percent)
     active_ring_frames = ring_frames;
     denver_audio_trace.mp3_slots = ring_frames;
     previous_callback = *(volatile const uint32_t *)(uintptr_t)DAC_CALLBACK;
-    previous_volume = *(volatile const uint8_t *)(uintptr_t)DAC_VOLUME;
-    if (previous_volume > 90)
-        previous_volume = 90;
 
     owns_output = true;
     ((void (*)(void))(uintptr_t)MP3_STOP)();
     ((int (*)(uint32_t))(uintptr_t)DAC_SET_CALLBACK)(0);
-    const unsigned start_gain = denver_dac_gain(volume_percent);
-    ((void (*)(int, unsigned))(uintptr_t)MP3_START)(slot, start_gain);
+    // Start muted at gain 0 and ramp up smoothly after priming to eliminate clicks.
+    ((void (*)(int, unsigned))(uintptr_t)MP3_START)(slot, 0);
     denver_mp3_start_trace.stock_status = ((unsigned (*)(void))(uintptr_t)MP3_STATUS)();
     denver_mp3_start_trace.stock_callback = *(volatile const uint32_t *)(uintptr_t)DAC_CALLBACK;
     if (denver_mp3_start_trace.stock_status != 1 || denver_mp3_start_trace.stock_callback != MP3_DMA)
         return start_failed(START_OUTPUT);
-    denver_mp3_set_volume(volume_percent);
     const uint32_t context = *(volatile const uint32_t *)(uintptr_t)MP3_CONTEXT;
     *(volatile uint32_t *)(uintptr_t)(context + MP3_PCM_CALLBACK_OFFSET) =
         (uint32_t)(uintptr_t)output_decoded_frame;
     if (!track_duration_ms)
         track_duration_ms = stock_duration_ms();
     service_seen = false;
+    // Pre-fill the MP3 ring immediately so UI redraws right after start don't starve DMA.
+    service_decoder(false);
+    if (volume_percent)
+        denver_dac_ramp(denver_dac_gain(volume_percent));
     return true;
 }
 
@@ -426,12 +446,15 @@ bool denver_mp3_seek(uint32_t *position_ms, uint8_t volume_percent, bool paused)
     if (offset < 0)
         return false;
 
+    denver_dac_ramp(0);
     ((void (*)(void))(uintptr_t)MP3_STOP)();
     ((int (*)(uint32_t))(uintptr_t)DAC_SET_CALLBACK)(0);
-    if (!restart_decoder(context, (uint32_t)offset, paused ? 0 : denver_dac_gain(volume_percent)) ||
+    if (!restart_decoder(context, (uint32_t)offset, 0) ||
         (paused && !denver_mp3_set_paused(true, volume_percent))) {
         return start_failed(START_OUTPUT);
     }
+    if (!paused && volume_percent)
+        denver_dac_ramp(denver_dac_gain(volume_percent));
     service_seen = false;
     *position_ms = seek_time_at((uint32_t)offset - audio_start, duration, audio_bytes);
     return true;
@@ -454,12 +477,9 @@ static bool service_decoder(bool drawing)
         const unsigned queued = *queue;
         const bool queue_was_empty = service_seen && !queued;
         service_seen = true;
-        // Fill to ring capacity (up to six) outside drawing. Between strips, leave enough queued
-        // audio for the next strip and save larger bursts for a low queue.
-        const unsigned usable = active_ring_frames - 1;
-        const unsigned ring_target = usable < 8 ? usable : 8;
-        const unsigned target = drawing && ring_target > 2 ? ring_target - 1 : ring_target;
-        const unsigned limit = drawing ? 1 : 3;
+        // Use the full allocated ring; top off outside draw and decode up to 2 frames per strip during draw.
+        const unsigned target = active_ring_frames > 1 ? active_ring_frames - 1 : 1;
+        const unsigned limit = drawing ? 2 : target;
         for (unsigned i = 0; i < limit && *queue < target; ++i) {
             const uint32_t started = denver_debug_flags & DENVER_DEBUG_TRACE ? denver_ticks() : 0;
             const unsigned result = ((unsigned (*)(void))(uintptr_t)MP3_SERVICE)();
@@ -493,12 +513,14 @@ bool denver_mp3_set_paused(bool paused, uint8_t volume_percent)
         return false;
     const unsigned status = ((unsigned (*)(void))(uintptr_t)MP3_STATUS)();
     if (paused && status == 1) {
+        denver_dac_ramp(0);
         ((void (*)(void))(uintptr_t)MP3_PAUSE)();
         ((int (*)(void))(uintptr_t)DAC_STOP)();
     } else if (!paused && status == 2) {
-        // The stock resume routine reapplies the initial gain before starting.
+        // The stock resume routine reapplies its initial gain; mute immediately then ramp up.
         ((void (*)(void))(uintptr_t)MP3_RESUME)();
-        denver_mp3_set_volume(volume_percent);
+        ((int (*)(unsigned))(uintptr_t)DAC_SET_VOLUME)(0);
+        denver_dac_ramp(denver_dac_gain(volume_percent));
         service_seen = false;
     }
     return ((unsigned (*)(void))(uintptr_t)MP3_STATUS)() == (paused ? 2u : 1u);

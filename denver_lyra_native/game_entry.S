@@ -37,9 +37,17 @@ stub_game_dispatcher:
     l.ori   r3, r3, lo(music_flag)
     l.lwz   r4, 0(r3)
     l.sfeqi r4, 1
+    l.bf    .Lrun_lyra
+    l.nop   0
+    l.sfeqi r4, 3
     l.bnf   .Lrun_snake
     l.nop   0
 
+.Lrun_lyra:
+    # Store launch mode (1 = Music/Menu, 3 = Audiobook/Ebook) at 0x0207E19C.
+    l.movhi r5, 0x0207
+    l.ori   r5, r5, 0xe19c
+    l.sw    0(r5), r4
     # Mark the Lyra launch for the post-game callback.
     l.addi  r4, r0, 2
     l.sw    0(r3), r4
@@ -219,4 +227,30 @@ lyra_filter_stock_back:
     l.bf    .Lstock_input
     l.nop   0
     l.j     denver_input_done
+    l.nop   0
+
+    .global audiobook_trampoline
+audiobook_trampoline:
+    l.movhi r3, hi(music_flag)
+    l.ori   r3, r3, lo(music_flag)
+    l.addi  r4, r0, 3
+    l.sw    0(r3), r4
+    l.addi  r3, r0, 14
+    l.addi  r4, r0, 4
+    l.j     denver_app_switch
+    l.nop   0
+
+    # Skip Snake's dark-grey (Y=0x28) LCD wipe when launching Lyra Music/Audiobook.
+    .global maybe_clear_game4_bg
+maybe_clear_game4_bg:
+    l.movhi r4, hi(music_flag)
+    l.ori   r4, r4, lo(music_flag)
+    l.lwz   r4, 0(r4)
+    l.sfnei r4, 0
+    l.bf    .Lskip_grey_clear
+    l.nop   0
+    l.j     denver_stock_clear_bg
+    l.nop   0
+.Lskip_grey_clear:
+    l.jr    r9
     l.nop   0

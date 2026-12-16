@@ -8,7 +8,7 @@
 namespace {
 constexpr char slots[][13] = {"LYRAOPT0.DAT", "LYRAOPT1.DAT"};
 constexpr char signature[8] = {'L', 'Y', 'R', 'A', 'O', 'P', 'T', '1'};
-enum : uint8_t { volume_valid = 1, equalizer_valid = 2 };
+enum : uint8_t { volume_valid = 1, equalizer_valid = 2, gui_valid = 4 };
 
 struct Record {
     char magic[8];
@@ -132,6 +132,23 @@ void denver_state_save_equalizer(uint8_t preset, const int16_t (&bands)[5])
         current.flags |= equalizer_valid;
         current.preset = preset;
         memcpy(current.bands, bands, sizeof(bands));
+        dirty = true;
+    }
+}
+
+bool denver_state_load_gui(uint16_t &bits)
+{
+    if (!prepare() || !(current.flags & gui_valid))
+        return false;
+    bits = current.reserved;
+    return true;
+}
+
+void denver_state_save_gui(uint16_t bits)
+{
+    if (prepare() && (!(current.flags & gui_valid) || current.reserved != bits)) {
+        current.flags |= gui_valid;
+        current.reserved = bits;
         dirty = true;
     }
 }

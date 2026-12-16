@@ -5,7 +5,8 @@
 #include <string.h>
 
 // Native FLAC framing and residual coding, RFC 9639 sections 8–9.
-enum { INPUT_BYTES = 2048, MAX_BLOCK = 4608 };
+// 8 KiB SD read batching cuts SD-rail burst cadence by 4x on Denver hardware.
+enum { INPUT_BYTES = 8192, MAX_BLOCK = 4608 };
 static struct {
     int file;
     uint32_t size, first, end, rate, total, next_sample;
@@ -412,7 +413,8 @@ bool denver_flac_seek(uint32_t wanted)
     // CRC-8 to avoid decoding every earlier frame in the file.
     uint32_t low = flac.first, high = flac.size;
     for (unsigned probe = 0; low < high && probe < 32; ++probe) {
-        const uint32_t start = high - low > 32768 ? low + (high - low) / 2 : low;
+        const bool linear = high - low <= 32768;
+        const uint32_t start = linear ? low : low + (high - low) / 2;
         uint32_t at = start;
         if (!jump(at)) return false;
         for (; at < high && at - start < 32768; ++at) {
@@ -429,14 +431,19 @@ bool denver_flac_seek(uint32_t wanted)
                     flac.output_pos = wanted - frame.sample;
                     return true;
                 }
-                if (frame.sample > wanted) high = at;
-                else low = at + 1;
-                break;
+                if (frame.sample > wanted) {
+                    high = at;
+                    break;
+                }
+                low = at + 1;
+                if (!linear) break;
+                if (!jump(at + 1)) return false;
+                continue;
             }
             if (!jump(at + 1)) return false;
         }
         if (at >= high || at - start == 32768) {
-            if (start == low) return false;
+            if (linear) return false;
             high = start;
         }
     }
@@ -457,4 +464,13 @@ bool denver_flac_read(int16_t *output, uint32_t count)
         count -= available;
     }
     return true;
+}
+
+const struct denver_flac_api *denver_flac_module(void)
+{
+    static const struct denver_flac_api api = {
+        denver_flac_open, denver_flac_scratch_bytes, denver_flac_set_scratch,
+        denver_flac_seek, denver_flac_read
+    };
+    return &api;
 }

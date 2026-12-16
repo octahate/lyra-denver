@@ -157,8 +157,9 @@ bool id3_frames(int file, const uint8_t *header, uint8_t *buffer, size_t buffer_
     if (flags & 0x40) {
         if (end - at < 4 || !read_at(file, at, frame, 4)) return false;
         const uint32_t length = number(frame, 4, version == 4 ? 7 : 8);
-        if (length < 4 || length > end - at) return false;
-        at += length + (version == 3 ? 4 : 0);
+        const uint32_t total = length + (version == 3 ? 4u : 0u);
+        if (length < 4 || total < length || total > end - at) return false;
+        at += total;
     }
     for (unsigned i = 0; i < 96u && at + 10 <= end; ++i) {
         if (i && !(i & 7u)) lyra_denver_audio_poll();
@@ -172,9 +173,18 @@ bool id3_frames(int file, const uint8_t *header, uint8_t *buffer, size_t buffer_
                 track->artwork_key = denver_mp3_artwork_key(file, offset, bytes);
         }
         const bool selected = track ? frame[0] == 'T' : !std::memcmp(frame, "USLT", 4);
-        if (selected && !(frame[9] & 0x0C)) {
-            const size_t size = length < buffer_size ? length : buffer_size;
-            if (!read_at(file, at, buffer, size)) break;
+        const bool unsupported = version == 3 ? ((frame[9] & 0xC0u) != 0) : ((frame[9] & 0x0Eu) != 0);
+        uint32_t prefix = 0;
+        if (version == 3) {
+            if (frame[9] & 0x20u) prefix += 1;
+        } else {
+            if (frame[9] & 0x40u) prefix += 1;
+            if (frame[9] & 0x01u) prefix += 4;
+        }
+        if (selected && !unsupported && prefix < length) {
+            const uint32_t payload = length - prefix;
+            const size_t size = payload < buffer_size ? payload : buffer_size;
+            if (!read_at(file, at + prefix, buffer, size)) break;
             const unsigned encoding = buffer[0];
             if (encoding <= 3 && size > 1) {
                 const uint8_t *value = buffer + 1;
@@ -236,7 +246,7 @@ void denver_read_mp3_tags(const char *path, lyra::media::Track &track)
         !std::memcmp(header, "ID3", 3);
     if (has_id3v2)
         id3_frames(file, header, buffer, sizeof(buffer), &track, nullptr, 0);
-    if (!has_id3v2 && (!track.artist[0] || !track.album[0] || !track.title[0])) {
+    if (!track.artist[0] || !track.album[0] || !track.title[0]) {
         const int size = denver_sd_size(file);
         if (size >= 128 && size < (32 * 1024 * 1024) &&
             denver_sd_seek(file, size - 128) >= 0 &&
@@ -262,10 +272,11 @@ bool denver_mp3_jpeg(int file, uint32_t &offset, uint32_t &length)
     if (size < 10 || end > static_cast<uint32_t>(size)) return false;
     uint32_t at = 10;
     if (header[5] & 0x40) {
-        if (!read_at(file, at, frame, 4)) return false;
+        if (end - at < 4 || !read_at(file, at, frame, 4)) return false;
         const uint32_t ext = number(frame, 4, version == 4 ? 7 : 8);
-        if (ext < 4 || ext > end - at) return false;
-        at += ext + (version == 3 ? 4 : 0);
+        const uint32_t total = ext + (version == 3 ? 4u : 0u);
+        if (ext < 4 || total < ext || total > end - at) return false;
+        at += total;
     }
     for (unsigned i = 0; i < 96 && at + 10 <= end; ++i) {
         if (i && !(i & 7u)) lyra_denver_audio_poll();
@@ -395,13 +406,14 @@ void denver_read_flac_tags(const char *path, lyra::media::Track &track)
         if (block_type == 4) { // VORBIS_COMMENT
             const uint32_t block_end = reader.file_pos + block_length;
             uint32_t vendor_len = 0;
-            if (!reader.read_u32_le(vendor_len) || vendor_len > block_end - reader.file_pos) break;
+            if (block_end - reader.file_pos < 4 || !reader.read_u32_le(vendor_len) ||
+                vendor_len > block_end - reader.file_pos) break;
             if (!reader.skip(vendor_len)) break;
             uint32_t num_comments = 0;
-            if (!reader.read_u32_le(num_comments)) break;
+            if (block_end - reader.file_pos < 4 || !reader.read_u32_le(num_comments)) break;
             if (num_comments > 256) num_comments = 256;
 
-            for (uint32_t i = 0; i < num_comments && reader.file_pos < block_end; ++i) {
+            for (uint32_t i = 0; i < num_comments && block_end - reader.file_pos >= 4; ++i) {
                 if (i && !(i & 7u)) lyra_denver_audio_poll();
                 uint32_t comment_len = 0;
                 if (!reader.read_u32_le(comment_len) || comment_len > block_end - reader.file_pos) break;

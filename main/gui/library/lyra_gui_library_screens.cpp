@@ -233,7 +233,10 @@ void render_track_list()
 {
     char count_label[24];
     lyra::media::Group group{};
-    if (!lyra::media::group_at(s_selected_group_kind, s_selected_group, &group)) return;
+    if (!lyra::media::group_at(s_selected_group_kind, s_selected_group, &group)) {
+        render(View::Library);
+        return;
+    }
     const size_t matches = group.track_count;
     format_count(lyra::i18n::StringId::TracksCount, static_cast<uint32_t>(matches),
                  count_label, sizeof(count_label));
@@ -371,7 +374,10 @@ void artist_detail_list_event_cb(lv_event_t *event)
 void render_artist_detail()
 {
     lyra::media::Group artist{};
-    if (!lyra::media::group_at(lyra::media::GroupKind::Artist, s_selected_group, &artist)) return;
+    if (!lyra::media::group_at(lyra::media::GroupKind::Artist, s_selected_group, &artist)) {
+        render(View::Library);
+        return;
+    }
     make_header(artist.name, View::LibraryArtists, true);
     lv_obj_t *body = make_scroll_body(72);
     make_artist_detail_tab(body, 7, tr(lyra::i18n::StringId::Songs), ArtistDetailTab::Songs);
@@ -457,10 +463,16 @@ void album_list_event_cb(lv_event_t *event)
 void render_album_detail()
 {
     lyra::media::Group album{};
-    if (!lyra::media::group_at(lyra::media::GroupKind::Album, s_selected_group, &album)) return;
+    if (!lyra::media::group_at(lyra::media::GroupKind::Album, s_selected_group, &album)) {
+        render(View::Library);
+        return;
+    }
     const size_t representative = album.representative_track;
     lyra::media::Track track{};
-    if (!lyra::media::track_at(representative, &track)) return;
+    if (!lyra::media::track_at(representative, &track)) {
+        render(View::Library);
+        return;
+    }
     make_header(is_zeno_theme() ? tr(lyra::i18n::StringId::Album) : album.name, View::LibraryAlbums, true);
     lv_obj_t *body = make_scroll_body(72);
     lv_obj_t *summary = make_box(body, 7, 0, 306, 122, kSurface, 7, true);
@@ -677,6 +689,9 @@ void add_playlist_track_cb(lv_event_t *event)
             }
         }
         render(View::PlaylistDetail);
+    } else {
+        show_notice(tr(lyra::i18n::StringId::Playlists),
+                    "Could not add song. Playlist may be full.");
     }
 }
 
@@ -737,6 +752,7 @@ void show_playlist_manage_confirmation(PlaylistManageAction action, size_t playl
     lv_obj_set_style_bg_opa(overlay, LV_OPA_90, 0);
     lv_obj_add_flag(overlay, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_move_foreground(overlay);
+    register_confirm_overlay(overlay);
     lv_obj_t *dialog = make_box(overlay, 20, 126, 280, 228, kSurfaceRaised, 12);
     lv_obj_t *heading = make_label(dialog, title, kTextPrimary);
     lv_obj_align(heading, LV_ALIGN_TOP_MID, 0, 22);
@@ -812,8 +828,14 @@ void render_playlists(bool detail)
     // Returning to a playlist always ends the temporary library selection mode.
     s_playlist_add_mode = false;
     lyra::media::Playlist selected{};
+#if defined(LYRA_PLATFORM_DENVER)
+    s_selected_playlist_is_smart = false;
+    const bool smart_detail = false;
+#else
     const bool smart_detail = detail && s_selected_playlist_is_smart;
+#endif
     if (detail && !smart_detail && !lyra::media::playlist_at(s_selected_playlist, &selected)) {
+        render(View::Playlists);
         return;
     }
     const char *title = !detail ? tr(lyra::i18n::StringId::Playlists) : smart_detail ?
@@ -830,11 +852,17 @@ void render_playlists(bool detail)
             add_route(plus, View::PlaylistCreate);
         }
     }
-    if (!detail) {
+    if (!detail || !smart_detail) {
         lv_obj_t *manage = make_button(s_screen, 270, 32, 44, 36, kBackground, 4);
+#if defined(LYRA_PLATFORM_DENVER)
+        lv_obj_t *manage_label = make_label(manage,
+                                            s_playlist_manage_mode ? LV_SYMBOL_CLOSE : LV_SYMBOL_TRASH,
+                                            s_playlist_manage_mode ? kTextSecondary : kAccent);
+#else
         lv_obj_t *manage_label = make_label(manage,
                                             s_playlist_manage_mode ? LV_SYMBOL_CLOSE : LV_SYMBOL_EDIT,
                                             s_playlist_manage_mode ? kTextSecondary : kAccent);
+#endif
         lv_obj_center(manage_label);
         lv_obj_add_event_cb(manage, toggle_playlist_manage_cb, LV_EVENT_CLICKED, nullptr);
     }
@@ -861,6 +889,7 @@ void render_playlists(bool detail)
             lv_obj_set_pos(empty, 12, 0);
         }
 
+#if !defined(LYRA_PLATFORM_DENVER)
         const int smart_header_y = normal_count == 0 ? 34 : static_cast<int>(normal_count) * 62;
         lv_obj_t *smart_header = make_label(list, tr(lyra::i18n::StringId::SmartPlaylists), kTextMuted);
         lv_obj_set_pos(smart_header, 12, smart_header_y + 6);
@@ -878,6 +907,7 @@ void render_playlists(bool detail)
             lv_obj_add_event_cb(row, smart_playlist_cb, LV_EVENT_CLICKED,
                                 reinterpret_cast<void *>(static_cast<uintptr_t>(smart.kind)));
         }
+#endif
     } else {
         const size_t total = smart_detail ?
             lyra::media::smart_playlist_track_count(s_selected_smart_playlist) : selected.track_count;
@@ -944,6 +974,7 @@ void show_player_playlist_picker_cb(lv_event_t *)
 
     lv_obj_t *dialog = make_box(s_playlist_picker, 16, (picker_height - dialog_height) / 2,
                                 288, dialog_height, kSurfaceRaised, 10);
+    lv_obj_add_flag(dialog, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_t *title = make_label(dialog, tr(lyra::i18n::StringId::AddToPlaylistTitle), kTextPrimary);
     lv_obj_align(title, LV_ALIGN_TOP_LEFT, 12, 12);
     lv_obj_t *close = make_button(dialog, 246, 7, 34, 34, kSurface, 17);

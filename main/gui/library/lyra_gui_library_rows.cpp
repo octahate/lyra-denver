@@ -227,10 +227,15 @@ void play_track_from_row(size_t track_index, bool force_single)
         s_playback_scope = PlaybackScope::Single;
     }
     if (folder_queue) {
-        clear_saved_queue();
-        s_saved_queue = folder_queue;
-        s_saved_queue_count = folder_count;
+        const bool ok = assign_saved_queue(folder_queue, folder_count);
+        free_queue_indices(folder_queue);
+        if (!ok) {
+            show_notice(tr(lyra::i18n::StringId::Queue), tr(lyra::i18n::StringId::QueueAddFailed));
+            return;
+        }
         s_playback_scope = PlaybackScope::SavedQueue;
+    } else {
+        clear_saved_queue();
     }
     s_current_track = track_index;
     reset_shuffle_queue();
@@ -479,8 +484,8 @@ void make_page_controls(lv_obj_t *parent, int y, size_t total,
                         size_t page_size)
 {
     const size_t pages = (total + page_size - 1) / page_size;
-    if (pages <= 1) return;
     s_list_page_count = pages;
+    if (pages <= 1) return;
     lv_obj_t *first = make_button(parent, 7, y, 48, 42, kSurfaceRaised, 6);
     lv_obj_t *first_label = make_label(first, LV_SYMBOL_PREV, s_list_page ? kTextPrimary : kTextMuted);
     lv_obj_center(first_label);

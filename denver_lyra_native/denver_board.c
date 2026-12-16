@@ -25,6 +25,7 @@ enum {
     LCD_CTRL = 0x02002ab8,
     RTC_READ = 0x02047f44,
     RTC_SET = 0x020488d8,
+    TASK_START = 0x02007498,
 };
 
 static inline uint32_t write_luma(uint16_t pixel, uint8_t *luma)
@@ -94,35 +95,74 @@ void denver_idle_tick(void)
     ((void (*)(uint32_t))(uintptr_t)DELAY_TICKS)(1);
 }
 
+void denver_idle_ms(uint32_t ms)
+{
+    ((void (*)(uint32_t))(uintptr_t)DELAY_TICKS)(ms ? ms : 1u);
+}
+
 int denver_volume_button(bool poll_stock_keys)
 {
-    static uint32_t previous_raw;
-    static int32_t previous_edge;
-    static uint32_t last_event;
     static bool initialized;
+    static bool wait_release;
     static uint32_t last_poll;
+    static uint32_t held_key = 0;
+    static uint32_t press_start_ms = 0;
+    static bool long_triggered = false;
+
     const uint32_t now = denver_ticks();
     if (poll_stock_keys && (!initialized || now != last_poll)) {
         last_poll = now;
         ((unsigned (*)(void))(uintptr_t)KEY_POLL)();
     }
     volatile const uint32_t *state = (volatile const uint32_t *)(uintptr_t)KEY_STATE;
-    const int32_t edge = (int32_t)state[1];
     const uint32_t raw = state[2];
-    const bool changed = raw != previous_raw ||
-        ((edge == 1 || edge == -1) && previous_edge != 1 && previous_edge != -1);
-    previous_raw = raw;
-    previous_edge = edge;
     if (!initialized) {
         initialized = true;
+        wait_release = (raw == 34 || raw == 35);
         return 0;
     }
-    if (!changed || (raw != 34 && raw != 35))
+    if (wait_release) {
+        if (raw != 34 && raw != 35) wait_release = false;
         return 0;
-    if (now - last_event < 180)
+    }
+
+    // Button down edge: user just pressed Vol- (34) or Vol+ (35)
+    if ((raw == 34 || raw == 35) && held_key == 0) {
+        held_key = raw;
+        press_start_ms = now;
+        long_triggered = false;
+        denver_touch_reset_inactivity();
         return 0;
-    last_event = now;
-    return raw == 35 ? 1 : -1;
+    }
+
+    // Key is being held down
+    if (held_key != 0 && raw == held_key) {
+        if (!long_triggered && (now - press_start_ms >= 500)) {
+            long_triggered = true;
+            denver_touch_reset_inactivity();
+            // Long-press (>500ms): Vol+ (35) -> +2 (Next Track), Vol- (34) -> -2 (Prev Track)
+            return held_key == 35 ? 2 : -2;
+        }
+        return 0;
+    }
+
+    // Key released: user released the button
+    if (held_key != 0 && raw != held_key) {
+        const uint32_t released_key = held_key;
+        const bool was_long = long_triggered;
+        held_key = 0;
+        long_triggered = false;
+        denver_touch_reset_inactivity();
+
+        // If long press already fired, do not fire a tap on release
+        if (was_long) {
+            return 0;
+        }
+        // Short tap: Vol+ (35) -> +1 (Volume Up), Vol- (34) -> -1 (Volume Down)
+        return released_key == 35 ? 1 : -1;
+    }
+
+    return 0;
 }
 
 static bool s_screen_blanked = false;
@@ -137,11 +177,17 @@ void denver_screen_set_blanked(bool blanked)
 {
     s_screen_blanked = blanked;
     denver_lcd_set_backlight(blanked ? 0 : 100);
+    if (!blanked) {
+        wake_touch_held = true;
+    }
 }
 
-bool denver_power_button(bool poll_stock_keys)
+int denver_power_button(bool poll_stock_keys)
 {
-    static uint32_t previous_raw;
+    static bool initialized;
+    static bool previous_pressed;
+    static bool long_fired;
+    static uint32_t press_start_time;
     static uint32_t last_power_time;
     const uint32_t now = denver_ticks();
     if (poll_stock_keys) {
@@ -149,20 +195,65 @@ bool denver_power_button(bool poll_stock_keys)
     }
     volatile const uint32_t *state = (volatile const uint32_t *)(uintptr_t)KEY_STATE;
     const uint32_t raw = state[2];
-    const bool pressed = (raw == 41 || raw == 43);
-    const bool edge = pressed && (previous_raw != 41 && previous_raw != 43);
-    previous_raw = raw;
-    if (edge && (now - last_power_time >= 350)) {
-        last_power_time = now;
-        return true;
+    // Stock KEY_POLL hides keycode 41 for 30 polls while incrementing state[4]
+    // (0x020970c0) to distinguish short press (41 on release) vs long press (43).
+    // Reading state[4] > 0 fires on the immediate debounced press (~30ms) so a
+    // quick tap toggles the screen without holding, while holding >=1.2s (or
+    // stock long-press keycode 43 after >=1.0s) triggers clean system power-off.
+    const bool pressed = (state[4] > 0u) || (raw == 41u || raw == 43u);
+    if (!initialized) {
+        initialized = true;
+        previous_pressed = pressed;
+        long_fired = pressed;
+        press_start_time = now;
+        return 0;
     }
-    return false;
+    const bool edge = pressed && !previous_pressed;
+    previous_pressed = pressed;
+    if (!pressed) {
+        long_fired = false;
+        return 0;
+    }
+    if (edge) {
+        press_start_time = now;
+        long_fired = false;
+        if (now - last_power_time >= 350u) {
+            last_power_time = now;
+            denver_touch_reset_inactivity();
+            return 1;
+        }
+        return 0;
+    }
+    if (!long_fired) {
+        const uint32_t held_ms = now - press_start_time;
+        if (held_ms >= 1200u || (raw == 43u && held_ms >= 800u)) {
+            long_fired = true;
+            denver_touch_reset_inactivity();
+            return 2;
+        }
+    }
+    return 0;
+}
+
+void denver_request_power_off(void)
+{
+    // Identical to stock games at 0x0202160c / 0x02021c60:
+    // stock_task_start(TASK_POWER_OFF=1, 0) queues clean PMIC shutdown on exit.
+    ((void (*)(uint32_t, uint32_t))(uintptr_t)TASK_START)(1u, 0u);
 }
 
 static uint32_t last_touch_interaction_ms;
 
 struct denver_touch denver_touch_read(void)
 {
+    if (s_screen_blanked) {
+        return (struct denver_touch){
+            .x = 0,
+            .y = 0,
+            .down = false,
+            .back = false,
+        };
+    }
     volatile const uint32_t *touch = (volatile const uint32_t *)(uintptr_t)TOUCH_STATE;
     const uint32_t x = touch[3];
     const uint32_t y = touch[4];
@@ -171,17 +262,12 @@ struct denver_touch denver_touch_read(void)
     const bool inside = x < DENVER_WIDTH && y < DENVER_HEIGHT;
     bool down = inside && released == 0 && (special == 1 || special == 2);
     bool back = special == 4;
-    if (down || back) {
-        last_touch_interaction_ms = denver_ticks();
-    }
-    if (s_screen_blanked && (down || back)) {
-        // Any touch interaction wakes the screen back up
-        denver_screen_set_blanked(false);
-        wake_touch_held = true;
-    }
     if (wake_touch_held) {
         if (!down && !back) wake_touch_held = false;
         down = back = false;
+    }
+    if (down || back) {
+        last_touch_interaction_ms = denver_ticks();
     }
     return (struct denver_touch){
         .x = inside ? (uint16_t)x : 0,
@@ -193,11 +279,18 @@ struct denver_touch denver_touch_read(void)
 
 uint32_t denver_touch_last_interaction_ms(void)
 {
+    if (!last_touch_interaction_ms) last_touch_interaction_ms = denver_ticks();
     return last_touch_interaction_ms;
+}
+
+void denver_touch_reset_inactivity(void)
+{
+    last_touch_interaction_ms = denver_ticks();
 }
 
 bool denver_touch_is_pressed(void)
 {
+    if (s_screen_blanked) return false;
     volatile const uint32_t *touch = (volatile const uint32_t *)(uintptr_t)TOUCH_STATE;
     const uint32_t x = touch[3];
     const uint32_t y = touch[4];
@@ -219,6 +312,13 @@ bool denver_poll_usb_host(void)
     return *(volatile const uint8_t *)(uintptr_t)USB_MODE == 2;
 }
 
+static struct {
+    uint16_t year;
+    uint8_t month, day, hour, minute;
+    bool valid;
+} rtc_cached;
+static uint32_t rtc_last_poll;
+
 bool denver_rtc_set(uint16_t year, uint8_t month, uint8_t day,
                     uint8_t hour, uint8_t minute, uint8_t second)
 {
@@ -233,25 +333,20 @@ bool denver_rtc_set(uint16_t year, uint8_t month, uint8_t day,
         hour > 23 || minute > 59 || second > 59) return false;
     ((void (*)(const void *))(uintptr_t)RTC_SET)(&time);
     ((void (*)(void *))(uintptr_t)RTC_READ)(&check);
+    rtc_cached.valid = false;
     return check.year == year && check.month == month && check.day == day &&
            check.hour == hour && check.minute == minute;
 }
 
 bool denver_rtc_now(uint16_t *year, uint8_t *month, uint8_t *day, uint8_t *hour, uint8_t *minute)
 {
-    static struct {
-        uint16_t year;
-        uint8_t month, day, hour, minute;
-        bool valid;
-    } cached;
-    static uint32_t last_poll;
     const uint32_t now = denver_ticks();
-    if (cached.valid && (now - last_poll < 1000)) {
-        if (year) *year = cached.year;
-        if (month) *month = cached.month;
-        if (day) *day = cached.day;
-        if (hour) *hour = cached.hour;
-        if (minute) *minute = cached.minute;
+    if (rtc_cached.valid && (now - rtc_last_poll < 1000)) {
+        if (year) *year = rtc_cached.year;
+        if (month) *month = rtc_cached.month;
+        if (day) *day = rtc_cached.day;
+        if (hour) *hour = rtc_cached.hour;
+        if (minute) *minute = rtc_cached.minute;
         return true;
     }
     struct {
@@ -271,13 +366,13 @@ bool denver_rtc_now(uint16_t *year, uint8_t *month, uint8_t *day, uint8_t *hour,
         raw.hour > 23 || raw.minute > 59) {
         return false;
     }
-    cached.year = raw.year;
-    cached.month = raw.month;
-    cached.day = raw.day;
-    cached.hour = raw.hour;
-    cached.minute = raw.minute;
-    cached.valid = true;
-    last_poll = now;
+    rtc_cached.year = raw.year;
+    rtc_cached.month = raw.month;
+    rtc_cached.day = raw.day;
+    rtc_cached.hour = raw.hour;
+    rtc_cached.minute = raw.minute;
+    rtc_cached.valid = true;
+    rtc_last_poll = now;
     if (year) *year = raw.year;
     if (month) *month = raw.month;
     if (day) *day = raw.day;
@@ -330,3 +425,4 @@ void denver_frame_present(uint8_t *frame)
 {
     ((void (*)(uintptr_t))(uintptr_t)LCD_PRESENT)((uintptr_t)frame);
 }
+

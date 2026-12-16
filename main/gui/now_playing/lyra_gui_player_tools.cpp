@@ -603,7 +603,7 @@ void player_more_action_cb(lv_event_t *event)
             break;
         case MoreAction::AlbumArt:
             s_denver_cover_enabled = !s_denver_cover_enabled;
-            if (s_denver_cover_enabled) s_spectrum_enabled = false;
+            save_user_settings();
             render(View::Player);
             break;
 #else
@@ -670,8 +670,15 @@ void show_player_more_overlay()
 #endif
         lv_obj_t *label = make_label(choice, text, kTextPrimary);
         lv_obj_align(label, LV_ALIGN_LEFT_MID, 12, 0);
+#if defined(LYRA_PLATFORM_DENVER)
+        if (i != static_cast<size_t>(MoreAction::AlbumArt)) {
+            lv_obj_t *arrow = make_label(choice, LV_SYMBOL_RIGHT, kAccent);
+            lv_obj_align(arrow, LV_ALIGN_RIGHT_MID, -12, 0);
+        }
+#else
         lv_obj_t *arrow = make_label(choice, LV_SYMBOL_RIGHT, kAccent);
         lv_obj_align(arrow, LV_ALIGN_RIGHT_MID, -12, 0);
+#endif
         lv_obj_add_event_cb(choice, player_more_action_cb, LV_EVENT_CLICKED,
             reinterpret_cast<void *>(static_cast<uintptr_t>(i)));
     }
@@ -746,6 +753,10 @@ void render_denver_sleep_timer_options()
                                 selected ? kAccentSurface : kSurface, 5, true);
         auto *label = make_label(row, tr(labels[i]), kTextPrimary);
         lv_obj_align(label, LV_ALIGN_LEFT_MID, 12, 0);
+        if (selected) {
+            auto *check = make_label(row, LV_SYMBOL_OK, kAccent);
+            lv_obj_align(check, LV_ALIGN_RIGHT_MID, -12, 0);
+        }
         lv_obj_add_event_cb(row, [](lv_event_t *event) {
             s_sleep_timer_minutes = static_cast<uint16_t>(
                 reinterpret_cast<uintptr_t>(lv_event_get_user_data(event)));
@@ -768,6 +779,20 @@ void reset_player_action_ui()
     s_ab_a_button = nullptr;
     s_ab_b_button = nullptr;
     s_player_favorite_heart_icon = nullptr;
+}
+
+bool has_player_overlay()
+{
+    return s_more_overlay || s_speed_overlay || s_bookmarks_overlay;
+}
+
+bool close_player_overlays()
+{
+    if (!has_player_overlay()) return false;
+    close_more_overlay();
+    close_speed_overlay();
+    close_bookmarks_overlay();
+    return true;
 }
 
 bool is_player_ab_mode_active()
@@ -815,7 +840,7 @@ void make_player_action_buttons(lv_obj_t *parent, int y, bool favorite)
     lv_obj_t *queue = make_button(parent, q_x, y, btn_w, 38, kBackground, 7);
     lv_obj_t *queue_icon = make_label(queue, LV_SYMBOL_LIST, kTextSecondary);
     lv_obj_center(queue_icon);
-    add_route(queue, View::Queue);
+    lv_obj_add_event_cb(queue, open_queue_cb, LV_EVENT_CLICKED, nullptr);
 
     lv_obj_t *more = make_button(parent, m_x, y, btn_w, 38, kBackground, 7);
     lv_obj_t *more_label = make_label(more,
@@ -828,7 +853,7 @@ void make_player_action_buttons(lv_obj_t *parent, int y, bool favorite)
 #if defined(LYRA_PLATFORM_DENVER)
     lv_obj_set_style_text_font(more_label, lyra::font::ui(), 0);
 #else
-    lv_obj_set_style_text_font(more_label, &lv_font_montserrat_18, 0);
+    lv_obj_set_style_text_font(more_label, &lv_font_montserrat_16, 0);
 #endif
     lv_obj_center(more_label);
     lv_obj_add_event_cb(more, player_more_button_cb, LV_EVENT_CLICKED, nullptr);

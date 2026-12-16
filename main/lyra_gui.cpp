@@ -16,7 +16,10 @@ using namespace lyra::gui::internal;
 bool lyra_gui_platform_back()
 {
     if (!s_screen || s_setup_pending) return false;
+    if (s_scan_overlay || s_sort_overlay) return false;
     if (close_notice()) return false;
+    if (close_confirm_overlay()) return false;
+    if (file_viewer_close_overlay()) return false;
     if (s_volume_popup) {
         close_volume_popup();
         return false;
@@ -25,7 +28,19 @@ bool lyra_gui_platform_back()
         lv_obj_delete(s_queue_add_popup);
         return false;
     }
+    if (s_playlist_picker) {
+        close_playlist_picker();
+        return false;
+    }
+    if (close_player_overlays()) return false;
+#if defined(LYRA_PLATFORM_DENVER)
+    if (s_view == View::Menu ||
+        (s_launched_in_ebook && s_view == View::Ebook && s_navigation_depth == 0)) {
+        return true;
+    }
+#else
     if (s_view == View::Menu) return true;
+#endif
     nav_back_cb(nullptr);
     return false;
 }
@@ -46,17 +61,18 @@ void lyra_gui_platform_volume(int direction)
     }
 }
 
+bool lyra_gui_platform_swipe_blocked()
+{
+    return !s_screen || s_setup_pending || s_player_progress_dragging ||
+           s_volume_popup || s_queue_add_popup || s_playlist_picker ||
+           s_confirm_overlay || s_scan_overlay || s_sort_overlay ||
+           has_notice_overlay() || has_player_overlay() || file_viewer_has_overlay();
+}
+
 bool lyra_gui_platform_swipe(int direction)
 {
-    if (!s_screen || s_setup_pending) return false;
+    if (lyra_gui_platform_swipe_blocked()) return false;
 
-#if defined(LYRA_PLATFORM_DENVER)
-    if ((s_view == View::About || s_view == View::DisplaySettings || s_view == View::ThemeOptions) &&
-        (direction == 2 || direction == 3) && s_scroll_body) {
-        lv_obj_scroll_by_bounded(s_scroll_body, 0, direction == 2 ? -96 : 96, LV_ANIM_OFF);
-        return true;
-    }
-#endif
     if (s_view == View::Player) {
         if (direction == 0) {
             request_manual_queue_move(1);
@@ -74,12 +90,11 @@ bool lyra_gui_platform_swipe(int direction)
         }
     }
 
-#if !defined(LYRA_PLATFORM_DENVER)
     if (s_view == View::FileViewer) {
         return file_viewer_handle_swipe(direction);
     }
-#endif
 
+#if !defined(LYRA_PLATFORM_DENVER)
     if (s_view == View::Calendar) {
         if (direction == 0) {
             calendar_shift_month(1);
@@ -89,6 +104,20 @@ bool lyra_gui_platform_swipe(int direction)
             return true;
         }
     }
+#endif
+
+#if defined(LYRA_PLATFORM_DENVER)
+    if ((direction == 2 || direction == 3) && s_scroll_body) {
+        lv_obj_update_layout(s_scroll_body);
+        const bool can_scroll = direction == 2 ?
+            lv_obj_get_scroll_bottom(s_scroll_body) > 0 :
+            lv_obj_get_scroll_top(s_scroll_body) > 0;
+        if (can_scroll) {
+            lv_obj_scroll_by_bounded(s_scroll_body, 0, direction == 2 ? -96 : 96, LV_ANIM_OFF);
+            return true;
+        }
+    }
+#endif
 
     if (s_list_page_count > 1) {
         if (direction == 0 || direction == 2) {
@@ -197,13 +226,21 @@ esp_err_t lyra_gui_start(lv_display_t *display)
     s_date_format = DateFormat::DayMonthYear;
     s_use_24_hour = true;
     s_dst_enabled = false;
+#if defined(LYRA_PLATFORM_DENVER)
+    s_quick_seek = false;
+    s_dark_mode = false;
+    s_listening_hub = true;
+    s_show_nav = true;
+    s_denver_cover_enabled = true;
+    s_theme = Theme::Standard;
+    s_accent_colour = 1;
+#else
     s_dark_mode = true;
     s_listening_hub = true;
     s_theme = Theme::Standard;
-#if !defined(LYRA_PLATFORM_DENVER)
     s_neon_hud = false;
-#endif
     s_accent_colour = 0;
+#endif
     s_speaker_output_enabled = lyra::audio::kDefaultSpeakerOutputEnabled;
     s_equalizer_preset = EqualizerPreset::Custom;
     std::memset(s_equalizer_custom_bands, 0, sizeof(s_equalizer_custom_bands));
@@ -253,9 +290,19 @@ esp_err_t lyra_gui_start(lv_display_t *display)
     s_seen_duration_generation = status.duration_generation;
     s_seen_sorting_generation = status.sorting_generation;
     s_seen_search_generation = lyra::media::search_status().generation;
-    render(s_setup_pending ? View::SetupWelcome : View::Menu);
 #if defined(LYRA_PLATFORM_DENVER)
-    lv_timer_create(player_progress_poll_cb, 100, nullptr);
+    volatile uint32_t *launch_mode = reinterpret_cast<volatile uint32_t *>(0x0207E19Cu);
+    s_launched_in_ebook = (*launch_mode == 3u);
+    const View start_view = s_launched_in_ebook ? View::Ebook : View::Menu;
+    *launch_mode = 0u;
+    render(s_setup_pending ? View::SetupWelcome : start_view);
+#else
+    render(s_setup_pending ? View::SetupWelcome : View::Menu);
+#endif
+#if defined(LYRA_PLATFORM_DENVER)
+    // 500 ms avoids 10 FPS full-frame SDRAM memcpy churn during AAC/FLAC playback
+    // and cuts active-screen battery draw while keeping track advance responsive.
+    lv_timer_create(player_progress_poll_cb, 500, nullptr);
 #else
     lv_timer_create(player_progress_poll_cb, 250, nullptr);
 #endif

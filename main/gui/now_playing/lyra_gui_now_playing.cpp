@@ -81,13 +81,8 @@ uint32_t s_player_seek_preview_duration_ms;
 char s_player_seek_preview_path[lyra::audio::kMaxPath];
 
 #if defined(LYRA_PLATFORM_DENVER)
-lv_obj_t *s_player_visualizer_container = nullptr;
-lv_obj_t *s_player_vis_bars[DENVER_SPECTRUM_BANDS] = {nullptr};
-static int s_player_vis_last_h[DENVER_SPECTRUM_BANDS] = {0};
-lv_timer_t *s_player_vis_timer = nullptr;
 void build_player_visualizer_face();
 void visualizer_click_cb(lv_event_t *);
-void visualizer_timer_cb(lv_timer_t *);
 void open_denver_lyrics();
 #endif
 
@@ -304,52 +299,6 @@ void update_player_lyrics()
 #endif
 
 #if defined(LYRA_PLATFORM_DENVER)
-void visualizer_timer_cb(lv_timer_t *)
-{
-    if (!s_spectrum_enabled || !s_player_visualizer_container || !lv_obj_is_valid(s_player_visualizer_container)) {
-        if (s_player_vis_timer) {
-            lv_timer_delete(s_player_vis_timer);
-            s_player_vis_timer = nullptr;
-        }
-        denver_spectrum_set_active(false);
-        return;
-    }
-
-    // When the user touches or interacts with the screen, yield 100% CPU to the UI for silky responsiveness
-    if (denver_touch_is_pressed() || (denver_ticks() - denver_touch_last_interaction_ms() < 250)) {
-        return;
-    }
-
-    const bool is_playing = lyra::audio::status().playing && !lyra::audio::status().paused;
-    if (!is_playing) {
-        for (size_t i = 0; i < DENVER_SPECTRUM_BANDS; ++i) {
-            if (s_player_vis_bars[i] && s_player_vis_last_h[i] > 6) {
-                s_player_vis_last_h[i] = 6;
-                lv_obj_set_height(s_player_vis_bars[i], 6);
-                lv_obj_set_y(s_player_vis_bars[i], s_player_lyrics_height - 16);
-            }
-        }
-        return;
-    }
-
-    uint8_t bands[DENVER_SPECTRUM_BANDS] = {0};
-    denver_spectrum_get_bands(bands, nullptr, DENVER_SPECTRUM_BANDS);
-
-    const int kBaseY = s_player_lyrics_height - 10;
-    const int kMaxBarHeight = std::min(150, kBaseY);
-
-    for (size_t i = 0; i < DENVER_SPECTRUM_BANDS; ++i) {
-        if (!s_player_vis_bars[i]) continue;
-        int h = (bands[i] * kMaxBarHeight) / 100;
-        if (h < 6) h = 6;
-        if (std::abs(h - s_player_vis_last_h[i]) >= 8) {
-            s_player_vis_last_h[i] = h;
-            lv_obj_set_height(s_player_vis_bars[i], h);
-            lv_obj_set_y(s_player_vis_bars[i], kBaseY - h);
-        }
-    }
-}
-
 void visualizer_click_cb(lv_event_t *)
 {
     player_art_click_cb(nullptr);
@@ -362,10 +311,6 @@ void build_player_visualizer_face()
     if (s_player_flip_content) {
         lv_obj_remove_event_cb(s_player_flip_content, player_art_click_cb);
     }
-    if (s_player_vis_timer) {
-        lv_timer_delete(s_player_vis_timer);
-        s_player_vis_timer = nullptr;
-    }
     s_player_lyrics_visible = false;
     lv_obj_remove_event_cb(window, player_art_click_cb);
     lv_obj_clear_flag(window, LV_OBJ_FLAG_CLICKABLE);
@@ -376,54 +321,23 @@ void build_player_visualizer_face()
     s_player_flip_content = make_box(window, 0, 0, s_player_lyrics_width, s_player_lyrics_height, kBackground, 0);
     lv_obj_set_style_bg_opa(s_player_flip_content, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(s_player_flip_content, 0, 0);
-    s_player_visualizer_container = s_player_flip_content;
-
-    if (!s_spectrum_enabled) {
-        denver_spectrum_set_active(false);
-        lv_obj_add_flag(s_player_flip_content, LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_add_event_cb(s_player_flip_content, visualizer_click_cb, LV_EVENT_CLICKED, nullptr);
-        const int cover_height = std::min(168, s_player_lyrics_height);
-        const int cover_width = cover_height * 8 / 9;
-        auto *cover = make_box(s_player_flip_content,
-                               (s_player_lyrics_width - cover_width) / 2,
-                               (s_player_lyrics_height - cover_height) / 2,
-                               cover_width, cover_height, kArtworkSurface, 0);
-        if (!cover) return;
-        lv_obj_clear_flag(cover, LV_OBJ_FLAG_CLICKABLE);
-        lyra::media::Track track{};
-        if (lyra::media::track_at(s_player_lyrics_track_index, &track)) {
-            make_artwork_contents(cover, cover_width, cover_height, track, 0, true);
-        } else {
-            make_artwork_placeholder(cover, cover_width, cover_height);
-        }
-        return;
-    }
-
-    constexpr int kBarWidth = 26;
-    constexpr int kGap = 8;
-    constexpr int kTotalWidth = DENVER_SPECTRUM_BANDS * kBarWidth + (DENVER_SPECTRUM_BANDS - 1) * kGap;
-    const int start_x = (s_player_lyrics_width - kTotalWidth) / 2;
-    const int kBaseY = s_player_lyrics_height - 10;
-
-    for (size_t i = 0; i < DENVER_SPECTRUM_BANDS; ++i) {
-        s_player_vis_last_h[i] = 6;
-        const int bx = start_x + (int)i * (kBarWidth + kGap);
-        lv_obj_t *bar = lv_obj_create(s_player_flip_content);
-        lv_obj_set_pos(bar, bx, kBaseY - 6);
-        lv_obj_set_size(bar, kBarWidth, 6);
-        lv_obj_set_style_bg_color(bar, kAccent, 0);
-        lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, 0);
-        lv_obj_set_style_border_width(bar, 0, 0);
-        lv_obj_set_style_radius(bar, 6, 0);
-        lv_obj_clear_flag(bar, LV_OBJ_FLAG_SCROLLABLE);
-        lv_obj_clear_flag(bar, LV_OBJ_FLAG_CLICKABLE);
-        s_player_vis_bars[i] = bar;
-    }
-
-    denver_spectrum_set_active(true);
     lv_obj_add_flag(s_player_flip_content, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(s_player_flip_content, visualizer_click_cb, LV_EVENT_CLICKED, nullptr);
-    s_player_vis_timer = lv_timer_create(visualizer_timer_cb, 160, nullptr);
+
+    const int cover_height = std::min(168, s_player_lyrics_height);
+    const int cover_width = cover_height * 8 / 9;
+    auto *cover = make_box(s_player_flip_content,
+                           (s_player_lyrics_width - cover_width) / 2,
+                           (s_player_lyrics_height - cover_height) / 2,
+                           cover_width, cover_height, kArtworkSurface, 0);
+    if (!cover) return;
+    lv_obj_clear_flag(cover, LV_OBJ_FLAG_CLICKABLE);
+    lyra::media::Track track{};
+    if (s_denver_cover_enabled && lyra::media::track_at(s_player_lyrics_track_index, &track)) {
+        make_artwork_contents(cover, cover_width, cover_height, track, 0, true);
+    } else {
+        make_artwork_placeholder(cover, cover_width, cover_height);
+    }
 }
 #endif
 
@@ -437,7 +351,7 @@ struct DenverLyrics {
     int page;
     bool timed;
     struct Line { uint32_t time; const char *text; } lines[kDenverLyricLines];
-    char text[4097];
+    char text[2049];
 };
 DenverLyrics *s_denver_lyrics;
 
@@ -530,12 +444,6 @@ void open_denver_lyrics()
 {
     auto *window = s_player_flip_window;
     if (!window) return;
-    if (s_player_vis_timer) {
-        lv_timer_delete(s_player_vis_timer);
-        s_player_vis_timer = nullptr;
-    }
-    denver_spectrum_set_active(false);
-    s_player_visualizer_container = nullptr;
     lv_obj_clean(window);
     s_player_flip_content = nullptr;
     s_player_lyrics_visible = true;
@@ -551,7 +459,8 @@ void open_denver_lyrics()
     lv_obj_clear_flag(label, LV_OBJ_FLAG_CLICKABLE);
     lv_label_set_long_mode(label, LV_LABEL_LONG_MODE_WRAP);
     lv_obj_center(label);
-    auto *panel = static_cast<DenverLyrics *>(lv_malloc(sizeof(DenverLyrics)));
+    if (denver_heap_largest_free() < sizeof(DenverLyrics) + 8192u) return;
+    auto *panel = static_cast<DenverLyrics *>(std::malloc(sizeof(DenverLyrics)));
     if (!panel) return;
     new (panel) DenverLyrics{};
     panel->label = label;
@@ -559,9 +468,9 @@ void open_denver_lyrics()
             auto *old = static_cast<DenverLyrics *>(lv_event_get_user_data(event));
             if (old->load) lv_timer_delete(old->load);
             if (s_denver_lyrics == old) s_denver_lyrics = nullptr;
-            lv_free(old);
+            std::free(old);
         }, LV_EVENT_DELETE, panel)) {
-        lv_free(panel);
+        std::free(panel);
         return;
     }
     s_denver_lyrics = panel;
@@ -999,19 +908,6 @@ void player_lyrics_close_cb(lv_event_t *)
 
 void reset_player_lyrics_state()
 {
-#if defined(LYRA_PLATFORM_DENVER)
-    denver_spectrum_set_active(false);
-    if (s_player_vis_timer) {
-        lv_timer_delete(s_player_vis_timer);
-        s_player_vis_timer = nullptr;
-    }
-    s_player_visualizer_container = nullptr;
-    for (size_t i = 0; i < DENVER_SPECTRUM_BANDS; ++i) {
-        s_player_vis_bars[i] = nullptr;
-        s_player_vis_last_h[i] = 0;
-    }
-#endif
-
 #if !defined(LYRA_PLATFORM_DENVER)
     ++s_player_lyrics_generation;
     if (s_player_flip_window) lv_anim_delete(s_player_flip_window, nullptr);
@@ -1148,19 +1044,6 @@ void update_player_progress()
     char duration[16];
     format_playback_time(position_ms, false, elapsed, sizeof(elapsed));
     format_playback_time(duration_ms, duration_ms == 0, duration, sizeof(duration));
-#if defined(LYRA_PLATFORM_DENVER)
-    if (duration_ms == 0) {
-        const auto diag = denver_mp3_read_diagnostics();
-        if (diag.last_start_failure) {
-            snprintf(duration, sizeof(duration), "E:%u:%uK",
-                     static_cast<unsigned>(diag.last_start_failure),
-                     static_cast<unsigned>(denver_heap_largest_free() / 1024));
-        } else if (audio_status.last_error != ESP_OK) {
-            snprintf(duration, sizeof(duration), "E:P:%uK",
-                     static_cast<unsigned>(denver_heap_largest_free() / 1024));
-        }
-    }
-#endif
     if (s_player_elapsed_label) set_label_text_if_changed(s_player_elapsed_label, elapsed);
     if (s_player_duration_label) set_label_text_if_changed(s_player_duration_label, duration);
     update_player_lyrics();
@@ -1212,8 +1095,21 @@ void make_player_quick_seek_button(lv_obj_t *parent, int x, int y, bool forward)
 
     // The arc leaves a lower gap. Point the arrowhead along its clockwise or
     // counter-clockwise tangent to make the direction clear at a glance.
+#if defined(LYRA_PLATFORM_DENVER)
+    static const lv_point_precise_t forward_head[] = {
+        {denver_scale_x(32), denver_scale_y(16)},
+        {denver_scale_x(30), denver_scale_y(22)},
+        {denver_scale_x(36), denver_scale_y(20)},
+    };
+    static const lv_point_precise_t backward_head[] = {
+        {denver_scale_x(8), denver_scale_y(20)},
+        {denver_scale_x(14), denver_scale_y(22)},
+        {denver_scale_x(12), denver_scale_y(16)},
+    };
+#else
     static const lv_point_precise_t forward_head[] = {{32, 16}, {30, 22}, {36, 20}};
     static const lv_point_precise_t backward_head[] = {{8, 20}, {14, 22}, {12, 16}};
+#endif
     lv_obj_t *arrowhead = lv_line_create(button);
     lv_obj_set_pos(arrowhead, 0, 0);
     lv_obj_set_size(arrowhead, kButtonWidth, kButtonHeight);
@@ -1592,6 +1488,11 @@ void update_player_track()
         build_player_visualizer_face();
     }
 #endif
+}
+
+bool is_player_visualizer_active()
+{
+    return false;
 }
 
 } // namespace lyra::gui::internal

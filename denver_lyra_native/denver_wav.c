@@ -1,4 +1,5 @@
 #include "denver_wav.h"
+#include "denver_aac.h"
 #include "denver_alac.h"
 #include "denver_audio.h"
 #include "denver_board.h"
@@ -14,14 +15,15 @@ enum { BATCH_TEST_BYTES = 16 * 1024 };
 enum { DAC_START = 0x0204550c, DAC_STOP = 0x020455b8, DAC_GAIN = 0x020455e4,
        DAC_RELOAD = 0x02045648, DAC_CALLBACK = 0x0204566c,
        STOCK_CALLBACK = 0x0209e960, STOCK_GAIN = 0x0209e964, DCACHE_SYNC = 0x02039bd4 };
-enum format { PCM, FLAC, ALAC };
+enum format { PCM, FLAC, ALAC, AAC };
 enum { PCM_OPEN = 1, PCM_HEADER, PCM_MEMORY, PCM_POSITION, PCM_READ, PCM_OUTPUT };
 
-volatile uint32_t denver_pcm_failures[3];
-static uint32_t pcm_missed[3];
+volatile uint32_t denver_pcm_failures[4];
+static uint32_t pcm_missed[4];
 volatile uint32_t denver_flac_slots;
 volatile uint32_t denver_flac_max_fill_ms;
 volatile uint32_t denver_alac_slots, denver_alac_block_bytes, denver_alac_max_fill_ms;
+volatile uint32_t denver_aac_slots, denver_aac_block_bytes, denver_aac_max_fill_ms;
 volatile uint32_t denver_pcm_ram_silence_runs;
 volatile uint32_t denver_pcm_batch_reads;
 
@@ -35,7 +37,7 @@ static struct {
     bool separate_buffers;
     uint32_t input_used, input_valid, source_remaining;
     uint32_t previous_callback;
-    uint8_t previous_gain, volume;
+    uint8_t volume;
     uint32_t block_bytes, slots, sizes[MAX_SLOTS];
     volatile unsigned filled, queued;
     volatile bool drained;
@@ -68,6 +70,7 @@ const char *denver_pcm_format(const char *path)
     if (suffix(path, ".flac") || suffix(path, ".fla")) return "FLAC";
     if (suffix(path, ".alac") || suffix(path, ".ala")) return "ALAC";
     if (suffix(path, ".m4a")) return "M4A";
+    if (suffix(path, ".aac")) return "AAC";
     return NULL;
 }
 
@@ -215,6 +218,7 @@ static bool read_pcm(int16_t *out, uint32_t frames)
     }
     if (pcm.format == FLAC) return denver_flac_read(out, frames);
     if (pcm.format == ALAC) return denver_alac_read(out, frames);
+    if (pcm.format == AAC) return denver_aac_read(out, frames);
     if (pcm.batch_test) return read_batched_bytes((uint8_t *)out, frames * 2);
     const unsigned stride = pcm.bytes * pcm.channels;
     if (stride == 2 && pcm.channels == 1 && !pcm.big)
@@ -263,16 +267,18 @@ static bool fill(void)
     const uint32_t remaining = pcm.total - pcm.cursor;
     const uint32_t count = remaining < pcm.block_bytes / 2 ? remaining : pcm.block_bytes / 2;
     int16_t *out = (int16_t *)pcm.buffers[index];
-    const uint32_t started = denver_debug_flags & DENVER_DEBUG_TRACE ? denver_ticks() : 0;
+    const uint32_t started = (pcm.format != PCM || (denver_debug_flags & DENVER_DEBUG_TRACE))
+                                 ? denver_ticks() : 0;
     const bool ok = read_pcm(out, count);
     denver_audio_trace_refill(started);
-    if (pcm.format != PCM && (denver_debug_flags & DENVER_DEBUG_TRACE)) {
+    if (pcm.format != PCM) {
         const uint32_t elapsed = denver_ticks() - started;
-        volatile uint32_t *maximum = pcm.format == FLAC ? &denver_flac_max_fill_ms : &denver_alac_max_fill_ms;
+        volatile uint32_t *maximum = pcm.format == FLAC ? &denver_flac_max_fill_ms :
+                                     pcm.format == AAC ? &denver_aac_max_fill_ms :
+                                                         &denver_alac_max_fill_ms;
         if (elapsed > *maximum) *maximum = elapsed;
     }
     if (!ok) return false;
-    if (denver_spectrum_is_active()) denver_spectrum_feed_pcm16(out, count);
     // Stock DMA works in two-sample units.
     if (count & 1) out[count] = 0;
     const uint32_t bytes = ((count + 1) & ~1u) * 2;
@@ -289,9 +295,12 @@ static bool start_output(void)
     const unsigned index = pcm.queued % pcm.slots;
     ++pcm.queued;
     pcm.drained = false;
-    set_gain(pcm.volume);
-    return ((int (*)(unsigned, void *, uint32_t))(uintptr_t)DAC_START)(
-        pcm.rate, pcm.buffers[index], pcm.sizes[index]) == 0;
+    ((void (*)(unsigned))(uintptr_t)DAC_GAIN)(0);
+    if (((int (*)(unsigned, void *, uint32_t))(uintptr_t)DAC_START)(
+            pcm.rate, pcm.buffers[index], pcm.sizes[index]) != 0)
+        return false;
+    denver_dac_ramp(denver_dac_gain(pcm.volume));
+    return true;
 }
 
 static void free_buffers(void)
@@ -321,14 +330,17 @@ static bool allocate_alac_buffers(unsigned bytes, unsigned minimum, unsigned wan
 void denver_wav_stop(void)
 {
     if (pcm.owns_output) {
+        denver_dac_ramp(0);
         ((void (*)(void))(uintptr_t)DAC_STOP)();
         ((void (*)(uint32_t))(uintptr_t)DAC_CALLBACK)(pcm.previous_callback);
-        ((void (*)(unsigned))(uintptr_t)DAC_GAIN)(pcm.previous_gain);
     }
+    denver_spectrum_reset();
     if (pcm.file >= 0) denver_sd_close(pcm.file);
     free_buffers();
     if (pcm.input) denver_free(pcm.input);
+    if (pcm.format == FLAC) denver_flac_unload();
     if (pcm.format == ALAC) denver_alac_unload();
+    if (pcm.format == AAC) denver_aac_unload();
     pcm_missed[pcm.format] += pcm.missed_reload;
     memset(&pcm, 0, sizeof(pcm));
     pcm.file = -1;
@@ -336,7 +348,7 @@ void denver_wav_stop(void)
 
 uint32_t denver_pcm_missed_reloads(unsigned format)
 {
-    return format <= ALAC ? pcm_missed[format] + (pcm.format == format ? pcm.missed_reload : 0) : 0;
+    return format <= AAC ? pcm_missed[format] + (pcm.format == format ? pcm.missed_reload : 0) : 0;
 }
 
 static bool position(uint32_t ms)
@@ -346,6 +358,7 @@ static bool position(uint32_t ms)
     pcm.cursor = (uint32_t)frame;
     if (pcm.format == FLAC) return denver_flac_seek(pcm.cursor);
     if (pcm.format == ALAC) return denver_alac_seek(pcm.cursor);
+    if (pcm.format == AAC) return denver_aac_seek(pcm.cursor);
     if (pcm.ram_silence) return true;
     const uint32_t offset = pcm.offset + pcm.cursor * pcm.bytes * pcm.channels;
     pcm.input_used = pcm.input_valid = 0;
@@ -377,6 +390,7 @@ bool denver_wav_start(const char *path, uint32_t ms, uint8_t volume, uint32_t *d
     denver_audio_trace.pcm_underruns = 0;
     if (suffix(path, ".flac") || suffix(path, ".fla")) pcm.format = FLAC;
     if (suffix(path, ".m4a") || suffix(path, ".alac") || suffix(path, ".ala")) pcm.format = ALAC;
+    if (suffix(path, ".aac")) pcm.format = AAC;
     const int file = denver_sd_open(path);
     if (file < 0 || file > 3) return fail(PCM_OPEN);
     pcm.file = file;
@@ -385,19 +399,56 @@ bool denver_wav_start(const char *path, uint32_t ms, uint8_t volume, uint32_t *d
         if (!denver_flac_open(file, &pcm.rate, &pcm.total)) return fail(PCM_HEADER);
         scratch = denver_flac_scratch_bytes();
     } else if (pcm.format == ALAC) {
-        if (!denver_alac_open(file, &pcm.rate, &pcm.total)) return fail(PCM_HEADER);
-        scratch = denver_alac_scratch_bytes();
+        if (denver_alac_open(file, &pcm.rate, &pcm.total)) {
+            scratch = denver_alac_scratch_bytes();
+        } else if (suffix(path, ".m4a")) {
+            denver_alac_unload();
+            pcm.format = AAC;
+            if (!denver_aac_open(file, &pcm.rate, &pcm.total)) return fail(PCM_HEADER);
+            scratch = denver_aac_scratch_bytes();
+        } else {
+            return fail(PCM_HEADER);
+        }
+    } else if (pcm.format == AAC) {
+        if (!denver_aac_open(file, &pcm.rate, &pcm.total)) return fail(PCM_HEADER);
+        scratch = denver_aac_scratch_bytes();
     } else if (!pcm_header()) return fail(PCM_HEADER);
     if (!pcm.total || !supported_rate(pcm.rate)) return fail(PCM_HEADER);
     if (pcm.batch_test) scratch = BATCH_TEST_BYTES;
     // The ring and decoder scratch can occupy separate free regions.
-    pcm.input = denver_alloc(scratch, 64);
+    // Round scratch up to a 64-byte cache-line multiple so DMA reads never touch adjacent heap headers.
+    pcm.input = denver_alloc((scratch + 63u) & ~63u, 64);
     if (!pcm.input) return fail(PCM_MEMORY);
     // A 4,096-frame ALAC packet can take longer to decode than a 2,048-frame
     // DMA block lasts. Prefer at least a packet's worth of total headroom.
     if (pcm.format == ALAC) {
         if (!allocate_alac_buffers(8192, 3, 4))
             allocate_alac_buffers(4096, 5, MAX_SLOTS);
+    } else if (pcm.format == AAC) {
+        // Prefer 6 / 5 / 4 contiguous 4,096 B (46.4 ms, 2 native AAC frames) slots
+        // like FLAC (minimal allocator overhead), then fragmented 4,096 / 2,048 / 1,024 B.
+        for (unsigned slots = MAX_SLOTS; !pcm.slots && slots >= MIN_SLOTS; --slots) {
+            uint8_t *memory = denver_alloc(slots * MAX_BLOCK_BYTES, 64);
+            if (!memory) continue;
+            pcm.separate_buffers = false;
+            pcm.block_bytes = MAX_BLOCK_BYTES;
+            pcm.slots = slots;
+            for (unsigned i = 0; i < slots; ++i) pcm.buffers[i] = memory + i * MAX_BLOCK_BYTES;
+        }
+        if (!pcm.slots &&
+            !allocate_alac_buffers(4096, 4, 6) &&
+            !allocate_alac_buffers(4096, 3, 6) &&
+            !allocate_alac_buffers(2048, 4, 6)) {
+            uint8_t *memory = denver_alloc(3 * MIN_BLOCK_BYTES, 64);
+            if (memory) {
+                pcm.separate_buffers = false;
+                pcm.block_bytes = MIN_BLOCK_BYTES;
+                pcm.slots = 3;
+                for (unsigned i = 0; i < 3; ++i) pcm.buffers[i] = memory + i * MIN_BLOCK_BYTES;
+            } else {
+                allocate_alac_buffers(1024, 3, 6);
+            }
+        }
     }
     // At 48 kHz, an 8 KiB mono block gives the next SD refill about 85 ms.
     // Keep the smaller ring available when the stock heap is fragmented.
@@ -422,14 +473,18 @@ bool denver_wav_start(const char *path, uint32_t ms, uint8_t volume, uint32_t *d
         denver_alac_slots = pcm.slots;
         denver_alac_block_bytes = pcm.block_bytes;
     }
+    if (pcm.format == AAC) {
+        denver_aac_slots = pcm.slots;
+        denver_aac_block_bytes = pcm.block_bytes;
+    }
     if (pcm.format == FLAC) denver_flac_set_scratch(pcm.input);
     if (pcm.format == ALAC) denver_alac_set_scratch(pcm.input);
+    if (pcm.format == AAC) denver_aac_set_scratch(pcm.input);
     pcm.volume = volume;
     pcm.paused = paused;
     if (!position(ms)) return fail(PCM_POSITION);
     if (!prime()) return fail(PCM_READ);
     pcm.previous_callback = *(volatile const uint32_t *)(uintptr_t)STOCK_CALLBACK;
-    pcm.previous_gain = *(volatile const uint8_t *)(uintptr_t)STOCK_GAIN;
     ((void (*)(void (*)(unsigned)))(uintptr_t)DAC_CALLBACK)(audio_irq);
     pcm.owns_output = true;
     if (!paused && !start_output()) return fail(PCM_OUTPUT);
@@ -442,6 +497,7 @@ bool denver_wav_start(const char *path, uint32_t ms, uint8_t volume, uint32_t *d
 bool denver_wav_seek(uint32_t ms, uint8_t volume)
 {
     if (!pcm.owns_output) return false;
+    denver_dac_ramp(0);
     ((void (*)(void))(uintptr_t)DAC_STOP)();
     pcm.volume = volume;
     return position(ms) && prime() && (pcm.paused || start_output());
@@ -454,9 +510,14 @@ bool denver_wav_set_paused(bool paused, uint8_t volume)
     pcm.paused = paused;
     pcm.volume = volume;
     if (paused) {
+        denver_dac_ramp(0);
         ((void (*)(void))(uintptr_t)DAC_STOP)();
-        // Replay the active and pending slots so a pause never skips audio.
-        pcm.queued -= pcm.queued > 1 ? 2 : pcm.queued;
+        // Replay up to 2 queued slots without rewinding past overwritten ring slots.
+        uint32_t rewind = pcm.queued > 1 ? 2 : pcm.queued;
+        const uint32_t buffered = pcm.filled - pcm.queued;
+        const uint32_t spare = buffered < pcm.slots ? pcm.slots - buffered : 0;
+        if (rewind > spare) rewind = spare;
+        pcm.queued -= rewind;
         return true;
     }
     return start_output();
@@ -475,15 +536,15 @@ static bool service(unsigned limit)
     while (limit-- && pcm.cursor < pcm.total && pcm.filled - pcm.queued < (pcm.drained ? pcm.slots : pcm.slots - 2))
         if (!fill()) return fail(PCM_READ);
     if (pcm.drained && pcm.queued < pcm.filled &&
-        (pcm.format != ALAC || pcm.cursor == pcm.total || pcm.filled - pcm.queued >= pcm.slots - 1)) {
+        (pcm.format == PCM || pcm.cursor == pcm.total || pcm.filled - pcm.queued >= pcm.slots - 1)) {
         if (!start_output()) return fail(PCM_OUTPUT);
     }
     return true;
 }
 
 uint32_t denver_wav_sample_rate(void) { return pcm.rate; }
-bool denver_wav_service(void) { return service(2); }
-bool denver_wav_service_during_draw(void) { return service(1); }
+bool denver_wav_service(void) { return service(4); }
+bool denver_wav_service_during_draw(void) { return service(2); }
 void denver_wav_set_volume(uint8_t volume)
 {
     pcm.volume = volume;

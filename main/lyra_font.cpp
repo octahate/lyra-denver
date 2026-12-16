@@ -8,7 +8,7 @@
 extern "C" {
 #if defined(LYRA_PLATFORM_DENVER)
 extern const lv_font_t lyra_unicode_12;
-extern const lv_font_t lv_font_montserrat_12;
+extern const lv_font_t denver_flash_font;
 #else
 extern const lv_font_t lyra_unicode_16;
 extern const lv_font_t lyra_cjk_16;
@@ -29,7 +29,7 @@ void init()
     if (s_initialized) return;
 #if defined(LYRA_PLATFORM_DENVER)
     s_ui_font = lyra_unicode_12;
-    s_ui_font.fallback = &lv_font_montserrat_12;
+    s_ui_font.fallback = &denver_flash_font;
 #else
     s_ui_font = lyra_unicode_16;
     // The supplement contains only catalog-required Han glyphs. LVGL walks

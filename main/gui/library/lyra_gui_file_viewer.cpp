@@ -3,6 +3,7 @@
 #if defined(LYRA_PLATFORM_DENVER)
 #include "denver_board.h"
 #include "denver_sd.h"
+#include "denver_snapshot.h"
 #include "lyra_denver_audio.h"
 extern "C" {
 volatile uint32_t denver_photo_report[7];
@@ -36,6 +37,59 @@ struct Bookmark {
 };
 
 Bookmark s_denver_bookmarks[4]{};
+bool s_denver_bookmarks_loaded = false;
+bool s_denver_bookmarks_dirty = false;
+constexpr char kBookmarkSlots[3][13] = {"LYRABMK0.DAT", "LYRABMK1.DAT", "LYRABMK2.DAT"};
+constexpr char kBookmarkMagic[8] = {'L', 'Y', 'R', 'A', 'B', 'M', 'K', '1'};
+denver::Snapshot s_bookmark_store(
+    kBookmarkSlots, kBookmarkMagic, sizeof(s_denver_bookmarks),
+    [](const denver::SnapshotHeader &header) {
+        return header.payload == sizeof(s_denver_bookmarks);
+    });
+
+void ensure_bookmarks_loaded()
+{
+    if (s_denver_bookmarks_loaded) return;
+    s_denver_bookmarks_loaded = true;
+    if (!denver_state_enabled() || !s_bookmark_store.find()) return;
+    const int file = s_bookmark_store.open_read();
+    if (file < 0 || file > 3) return;
+    Bookmark loaded[4]{};
+    const bool ok = denver::read_exact(file, loaded, sizeof(loaded));
+    denver_sd_close(file);
+    if (ok) {
+        for (auto &entry : loaded) entry.path[sizeof(entry.path) - 1] = '\0';
+        std::memcpy(s_denver_bookmarks, loaded, sizeof(s_denver_bookmarks));
+    }
+}
+
+void persist_bookmarks()
+{
+    if (!denver_state_enabled()) return;
+    denver::SnapshotHeader header{};
+    s_bookmark_store.initialize(header);
+    header.payload = sizeof(s_denver_bookmarks);
+    const uint32_t header_crc = denver_state_crc32(
+        UINT32_MAX, &header, offsetof(denver::SnapshotHeader, checksum));
+    header.checksum = ~denver_state_crc32(
+        header_crc, s_denver_bookmarks, sizeof(s_denver_bookmarks));
+    unsigned target = 0;
+    int file = -1;
+    if (s_bookmark_store.begin_write(header, target, file) != ESP_OK) return;
+    const bool written = denver::write_exact(file, s_denver_bookmarks, sizeof(s_denver_bookmarks));
+    if (s_bookmark_store.finish_write(header, target, file, written) == ESP_OK) {
+        s_denver_bookmarks_dirty = false;
+    }
+}
+
+void persist_bookmarks_if_idle()
+{
+    if (!s_denver_bookmarks_dirty) return;
+    const auto audio = lyra::audio::status();
+    if (!audio.playing || audio.paused) {
+        persist_bookmarks();
+    }
+}
 
 struct Viewer {
     char path[lyra::media::kMaxPath];
@@ -52,7 +106,7 @@ struct Viewer {
     uint32_t previous_offsets[32];
     unsigned previous_count;
     uint8_t font_size;
-    bool dark, is_text, loaded, changing_scale;
+    bool dark, is_text, loaded, changing_scale, bookmark_removed;
 };
 
 lv_obj_t *viewer_box(lv_obj_t *parent, int x, int y, int width, int height, lv_color_t color)
@@ -76,6 +130,7 @@ void release(Viewer *v)
 
 bool read_bookmark(Viewer *v, Bookmark *mark)
 {
+    ensure_bookmarks_loaded();
     for (const auto &entry : s_denver_bookmarks) {
         if (entry.used && std::strcmp(entry.path, v->path) == 0) {
             *mark = entry;
@@ -85,8 +140,9 @@ bool read_bookmark(Viewer *v, Bookmark *mark)
     return false;
 }
 
-void save_bookmark(Viewer *v)
+void store_bookmark(Viewer *v, bool update_status)
 {
+    ensure_bookmarks_loaded();
     Bookmark *slot = &s_denver_bookmarks[0];
     for (auto &entry : s_denver_bookmarks) {
         if (entry.used && std::strcmp(entry.path, v->path) == 0) {
@@ -97,29 +153,84 @@ void save_bookmark(Viewer *v)
             slot = &entry;
         }
     }
+    const uint32_t scroll = static_cast<uint32_t>(std::max<int32_t>(0, lv_obj_get_scroll_y(v->body)));
+    const uint8_t dark = v->dark ? 1 : 0;
+    const bool changed = !slot->used || slot->offset != v->offset || slot->scroll != scroll ||
+                         slot->font != v->font_size || slot->dark != dark ||
+                         std::strcmp(slot->path, v->path) != 0;
     slot->offset = v->offset;
-    slot->scroll = static_cast<uint32_t>(std::max<int32_t>(0, lv_obj_get_scroll_y(v->body)));
+    slot->scroll = scroll;
     slot->font = v->font_size;
-    slot->dark = v->dark ? 1 : 0;
+    slot->dark = dark;
     slot->used = 1;
     copy_ui_text(slot->path, sizeof(slot->path), v->path);
-    lv_label_set_text(v->status, tr(lyra::i18n::StringId::ReaderBookmarkSaved));
+    v->bookmark_removed = false;
+    if (changed) {
+        s_denver_bookmarks_dirty = true;
+        persist_bookmarks_if_idle();
+    }
+    if (update_status && v->status) {
+        lv_label_set_text(v->status, tr(lyra::i18n::StringId::ReaderBookmarkSaved));
+    }
+}
+
+void save_bookmark(Viewer *v)
+{
+    store_bookmark(v, true);
 }
 
 void remove_bookmark(Viewer *v)
 {
+    ensure_bookmarks_loaded();
+    bool changed = false;
     for (auto &entry : s_denver_bookmarks) {
         if (entry.used && std::strcmp(entry.path, v->path) == 0) {
             entry.used = 0;
             entry.path[0] = '\0';
+            changed = true;
         }
     }
+    if (changed) {
+        s_denver_bookmarks_dirty = true;
+        persist_bookmarks_if_idle();
+    }
+    v->bookmark_removed = true;
     lv_label_set_text(v->status, tr(lyra::i18n::StringId::ReaderBookmarkRemoved));
 }
 
 const lv_font_t *reader_font(unsigned size)
 {
-    return size == 0 ? lyra::font::ui() : &lv_font_montserrat_16;
+    if (size == 0) return lyra::font::ui();
+    static lv_font_t large = lv_font_montserrat_16;
+    large.fallback = lyra::font::ui();
+    return &large;
+}
+
+int32_t reader_line_height(Viewer *v)
+{
+    const lv_font_t *font = reader_font(v->font_size);
+    const int32_t lh = lv_font_get_line_height(font) +
+                       lv_obj_get_style_text_line_space(v->label, LV_PART_MAIN);
+    return lh > 0 ? lh : 16;
+}
+
+int32_t reader_page_height(Viewer *v)
+{
+    const int32_t lh = reader_line_height(v);
+    const int32_t avail_phys = denver_scale_y(356);
+    const int32_t lines = std::max<int32_t>(1, avail_phys / lh);
+    return lines * lh;
+}
+
+int32_t snap_scroll_to_line(Viewer *v, int32_t y)
+{
+    const int32_t lh = reader_line_height(v);
+    if (y <= 0) return 0;
+    const int32_t max_scroll = std::max<int32_t>(0,
+        lv_obj_get_scroll_bottom(v->body) + lv_obj_get_scroll_y(v->body));
+    int32_t snapped = ((y + lh / 2) / lh) * lh;
+    if (snapped > max_scroll) snapped = (max_scroll / lh) * lh;
+    return std::max<int32_t>(0, snapped);
 }
 
 void reader_style(Viewer *v)
@@ -131,7 +242,17 @@ void reader_style(Viewer *v)
     lv_obj_set_style_text_color(v->label, fg, 0);
     lv_obj_set_style_text_font(v->label, reader_font(v->font_size), 0);
     lv_obj_set_style_text_color(v->status, fg, 0);
+    // Size the reading viewport in physical pixels to an exact multiple of
+    // line_height so no letter at the top or bottom edge is ever sliced.
+    const int32_t avail_phys = denver_scale_y(356);
+    const int32_t page_h = reader_page_height(v);
+    const int32_t top_y_phys = denver_scale_y(72) + (avail_phys - page_h) / 2;
+    (::lv_obj_set_pos)(v->body, 0, top_y_phys);
+    (::lv_obj_set_size)(v->body, denver_scale_x(320), page_h);
+    (::lv_obj_set_pos)(v->label, denver_scale_x(10), 0);
     lv_obj_update_layout(v->body);
+    const int32_t cur_y = lv_obj_get_scroll_y(v->body);
+    lv_obj_scroll_to_y(v->body, snap_scroll_to_line(v, cur_y), LV_ANIM_OFF);
 }
 
 int open_sd_path(const char *path)
@@ -180,6 +301,15 @@ bool text_page(Viewer *v, uint32_t offset, uint32_t scroll = 0)
             const unsigned needed = lead < 0x80 ? 1 : lead < 0xE0 ? 2 : lead < 0xF0 ? 3 : 4;
             if (count - last < needed) count = last;
         }
+        // Prefer breaking a chunk on whitespace/newline so words are not split across pages.
+        const size_t min_break = count > start + 64 ? count - 48 : start;
+        for (size_t b = count; b > min_break; --b) {
+            const char ch = v->text[b - 1];
+            if (ch == '\n' || ch == ' ' || ch == '\t') {
+                count = b;
+                break;
+            }
+        }
     }
     v->offset = offset + static_cast<uint32_t>(start);
     v->next_offset = offset + static_cast<uint32_t>(count);
@@ -201,8 +331,41 @@ bool text_page(Viewer *v, uint32_t offset, uint32_t scroll = 0)
                   static_cast<unsigned long>(v->file_size));
     lv_label_set_text(v->status, position);
     reader_style(v);
-    lv_obj_scroll_to_y(v->body, scroll, LV_ANIM_OFF);
+    lv_obj_scroll_to_y(v->body, snap_scroll_to_line(v, static_cast<int32_t>(scroll)), LV_ANIM_OFF);
     return true;
+}
+
+void text_next(Viewer *v);
+void text_previous(Viewer *v, bool bottom = false);
+
+void text_page_scroll(Viewer *v, int direction)
+{
+    const int32_t lh = reader_line_height(v);
+    const int32_t page_h = reader_page_height(v);
+    const int32_t cur = lv_obj_get_scroll_y(v->body);
+    const int32_t rem_bottom = lv_obj_get_scroll_bottom(v->body);
+    if (direction > 0) {
+        if (rem_bottom <= lh / 2) {
+            text_next(v);
+            return;
+        }
+        int32_t next_y = ((cur + page_h) / lh) * lh;
+        const int32_t max_y = cur + rem_bottom;
+        if (next_y > max_y) next_y = max_y;
+        // Snap down to whole line unless we are already at the very last line.
+        if (next_y < max_y) next_y = (next_y / lh) * lh;
+        else next_y = ((max_y + lh - 1) / lh) * lh;
+        lv_obj_scroll_to_y(v->body, std::min(next_y, max_y), LV_ANIM_OFF);
+    } else {
+        if (cur <= lh / 2) {
+            text_previous(v, true);
+            return;
+        }
+        int32_t prev_y = cur - page_h;
+        if (prev_y < 0) prev_y = 0;
+        else prev_y = (prev_y / lh) * lh;
+        lv_obj_scroll_to_y(v->body, prev_y, LV_ANIM_OFF);
+    }
 }
 
 void text_next(Viewer *v)
@@ -218,7 +381,7 @@ void text_next(Viewer *v)
     }
 }
 
-void text_previous(Viewer *v, bool bottom = false)
+void text_previous(Viewer *v, bool bottom)
 {
     if (!v->offset) return;
     const uint32_t offset = v->previous_count ? v->previous_offsets[v->previous_count - 1] :
@@ -226,8 +389,16 @@ void text_previous(Viewer *v, bool bottom = false)
     if (text_page(v, offset)) {
         if (v->previous_count) --v->previous_count;
         if (bottom) {
-            lv_obj_scroll_to_y(v->body, std::max<int32_t>(0,
-                lv_obj_get_scroll_bottom(v->body) + lv_obj_get_scroll_y(v->body)), LV_ANIM_OFF);
+            const int32_t lh = reader_line_height(v);
+            const int32_t page_h = reader_page_height(v);
+            const int32_t max_y = std::max<int32_t>(0,
+                lv_obj_get_scroll_bottom(v->body) + lv_obj_get_scroll_y(v->body));
+            // Land on the last full-page boundary so no top line is cut.
+            int32_t target = (max_y / page_h) * page_h;
+            if (max_y - target > lh / 2 && target + page_h <= max_y + page_h) {
+                target = (max_y / lh) * lh;
+            }
+            lv_obj_scroll_to_y(v->body, std::max<int32_t>(0, target), LV_ANIM_OFF);
         }
     }
 }
@@ -562,29 +733,22 @@ void viewer_action(lv_event_t *event)
     switch (reinterpret_cast<uintptr_t>(action)) {
         case 0: navigate_back(s_file_back_view); return;
         case 1:
-            if (v->is_text) { if (v->font_size) --v->font_size; reader_style(v); }
-            else image_scale(v, std::max(std::min(v->fit_zoom, kNativeZoom), v->zoom / 2));
+            if (v->font_size) --v->font_size;
+            reader_style(v);
             break;
         case 2:
-            if (v->is_text) { if (v->font_size < 1) ++v->font_size; reader_style(v); }
-            else image_scale(v, std::min(std::max(v->fit_zoom, kNativeZoom * 4), v->zoom * 2));
+            if (v->font_size < 1) ++v->font_size;
+            reader_style(v);
             break;
         case 3:
-            if (v->is_text) { v->dark = !v->dark; reader_style(v); }
-            else image_scale(v, v->fit_zoom, true);
+            v->dark = !v->dark;
+            reader_style(v);
             break;
         case 4: show_bookmark_menu(v); break;
-        case 5:
-            if (lv_obj_get_scroll_y(v->body) <= 0) text_previous(v, true);
-            else lv_obj_scroll_by(v->body, 0, 140, LV_ANIM_OFF);
-            break;
-        case 6:
-            if (lv_obj_get_scroll_bottom(v->body) <= 0) text_next(v);
-            else lv_obj_scroll_by(v->body, 0, -140, LV_ANIM_OFF);
-            break;
+        case 5: text_page_scroll(v, -1); break;
+        case 6: text_page_scroll(v, 1); break;
         case 7: text_previous(v); break;
         case 8: text_next(v); break;
-        case 9: image_scale(v, kNativeZoom); break;
     }
 }
 
@@ -605,37 +769,39 @@ void control(Viewer *v, int x, int y, int width, const char *text, unsigned acti
 
 static Viewer *s_active_viewer = nullptr;
 
-static bool open_adjacent_photo(int offset)
+bool file_viewer_has_overlay()
 {
-    if (app_files_open_adjacent(s_file_back_view, s_file_path, offset)) {
-        return true;
+    return s_active_viewer && s_active_viewer->bookmark_menu != nullptr;
+}
+
+bool file_viewer_close_overlay()
+{
+    if (!s_active_viewer || !s_active_viewer->bookmark_menu) return false;
+    close_bookmark_menu(s_active_viewer);
+    return true;
+}
+
+void flush_denver_bookmarks()
+{
+    if (s_active_viewer && s_active_viewer->is_text && s_active_viewer->file_size > 0 &&
+        s_active_viewer->body && !s_active_viewer->bookmark_removed) {
+        store_bookmark(s_active_viewer, false);
     }
-    if (offset < 0) {
-        navigate_back(s_file_back_view);
-        return true;
+    if (s_denver_bookmarks_dirty) {
+        persist_bookmarks();
     }
-    return false;
 }
 
 bool file_viewer_handle_swipe(int direction)
 {
     if (!s_active_viewer) return false;
     Viewer *v = s_active_viewer;
-    if (v->is_text) {
-        if (direction == 0 || direction == 2) {
-            text_next(v);
-            return true;
-        } else if (direction == 1 || direction == 3) {
-            text_previous(v);
-            return true;
-        }
-    } else {
-        if (v->zoom > v->fit_zoom) return false;
-        if (direction == 0) {
-            return open_adjacent_photo(1);
-        } else if (direction == 1) {
-            return open_adjacent_photo(-1);
-        }
+    if (direction == 0 || direction == 2) {
+        text_page_scroll(v, 1);
+        return true;
+    } else if (direction == 1 || direction == 3) {
+        text_page_scroll(v, -1);
+        return true;
     }
     return false;
 }
@@ -649,74 +815,56 @@ void render_file_viewer()
     }
     s_active_viewer = v;
     copy_ui_text(v->path, sizeof(v->path), s_file_path);
-    v->is_text = s_file_kind == lyra::media::FileKind::Text;
-    v->zoom = kNativeZoom;
-    v->fit_zoom = kNativeZoom;
+    v->is_text = true;
     v->root = viewer_box(s_screen, 0, 0, kScreenWidth, kScreenHeight, lv_color_hex(0));
     lv_obj_add_flag(v->root, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(v->root, [](lv_event_t *event) {
         auto *v = static_cast<Viewer *>(lv_event_get_user_data(event));
         if (s_active_viewer == v) s_active_viewer = nullptr;
+        if (v->body) {
+            if (v->file_size > 0 && !v->bookmark_removed) {
+                store_bookmark(v, false);
+            }
+            lv_obj_remove_event_cb_with_user_data(v->body, nullptr, v);
+            v->body = nullptr;
+        }
         close_bookmark_menu(v);
         release(v);
     }, LV_EVENT_DELETE, v);
-    v->body = viewer_box(v->root, 0, 72, 320, v->is_text ? 356 : kImageViewHeight, lv_color_hex(0));
+    v->body = viewer_box(v->root, 0, 72, 320, 356, lv_color_hex(0));
     lv_obj_add_flag(v->body, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_flag(v->body, LV_OBJ_FLAG_SCROLL_MOMENTUM);
-    lv_obj_set_scroll_dir(v->body, v->is_text ? LV_DIR_VER : LV_DIR_NONE);
+    lv_obj_set_scroll_dir(v->body, LV_DIR_VER);
     lv_obj_set_scrollbar_mode(v->body, LV_SCROLLBAR_MODE_AUTO);
-    v->status = make_label(v->root, v->is_text ? "" : tr(lyra::i18n::StringId::ImageLoading), lv_color_hex(0xFFFFFF));
+    v->status = make_label(v->root, "", lv_color_hex(0xFFFFFF));
     lv_obj_set_style_text_color(v->status, lv_color_hex(0xFFFFFF), 0);
     lv_obj_set_pos(v->status, 8, 49);
     lv_obj_set_width(v->status, 304);
     lv_label_set_long_mode(v->status, LV_LABEL_LONG_MODE_DOTS);
     control(v, 4, 4, 48, LV_SYMBOL_LEFT, 0);
-    control(v, 56, 4, 44, v->is_text ? "A-" : "-", 1);
-    control(v, 104, 4, 44, v->is_text ? "A+" : "+", 2);
-    control(v, 152, 4, 60, v->is_text ? "B/W" : tr(lyra::i18n::StringId::ImageFit), 3);
-    if (v->is_text) {
-        control(v, 216, 4, 100, tr(lyra::i18n::StringId::ReaderBookmark), 4);
-        control(v, 4, 434, 74, LV_SYMBOL_PREV, 7);
-        control(v, 82, 434, 74, LV_SYMBOL_UP, 5);
-        control(v, 160, 434, 74, LV_SYMBOL_DOWN, 6);
-        control(v, 238, 434, 78, LV_SYMBOL_NEXT, 8);
-        v->label = make_label(v->body, "", lv_color_hex(0));
-        lv_obj_set_pos(v->label, 10, 4);
-        lv_obj_set_width(v->label, 300);
-        lv_label_set_long_mode(v->label, LV_LABEL_LONG_MODE_WRAP);
-        Bookmark mark;
-        const bool saved = read_bookmark(v, &mark);
-        if (saved) { v->font_size = mark.font; v->dark = mark.dark != 0; }
-        text_page(v, saved ? mark.offset : 0, saved ? mark.scroll : 0);
-    } else {
-        control(v, 216, 4, 100, "1:1", 9);
-        lv_obj_clear_flag(v->body, LV_OBJ_FLAG_SCROLL_MOMENTUM);
-        lv_obj_clear_flag(v->body, LV_OBJ_FLAG_SCROLL_ELASTIC);
-        lv_obj_clear_flag(v->body, LV_OBJ_FLAG_SCROLL_CHAIN);
-        lv_obj_add_event_cb(v->body, [](lv_event_t *event) {
-            auto *v = static_cast<Viewer *>(lv_event_get_user_data(event));
-            const lv_event_code_t code = lv_event_get_code(event);
-            if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) {
-                v->dragging = false;
-                return;
-            }
-            if (code != LV_EVENT_PRESSED && code != LV_EVENT_PRESSING) return;
-            lv_indev_t *indev = lv_indev_active();
-            if (!indev || !v->loaded) return;
-            lv_point_t point;
-            lv_indev_get_point(indev, &point);
-            if (code == LV_EVENT_PRESSED) { v->dragging = true; v->drag_point = point; return; }
-            if (!v->dragging) return;
-            const int dx = point.x - v->drag_point.x;
-            const int dy = point.y - v->drag_point.y;
-            v->drag_point = point;
-            const int max_x = std::max<int>(0, int(scaled_dimension(v->img_width, v->zoom)) - int(kImagePixelWidth));
-            const int max_y = std::max<int>(0, int(scaled_dimension(v->img_height, v->zoom)) - int(kImagePixelHeight));
-            lv_obj_scroll_to(v->body, std::clamp<int>(lv_obj_get_scroll_x(v->body) - dx, 0, max_x),
-                std::clamp<int>(lv_obj_get_scroll_y(v->body) - dy, 0, max_y), LV_ANIM_OFF);
-        }, LV_EVENT_ALL, v);
-        load_denver_image(v);
-    }
+    control(v, 56, 4, 44, "A-", 1);
+    control(v, 104, 4, 44, "A+", 2);
+    control(v, 152, 4, 60, "B/W", 3);
+    control(v, 216, 4, 100, tr(lyra::i18n::StringId::ReaderBookmark), 4);
+    control(v, 4, 434, 74, LV_SYMBOL_PREV, 7);
+    control(v, 82, 434, 74, LV_SYMBOL_UP, 5);
+    control(v, 160, 434, 74, LV_SYMBOL_DOWN, 6);
+    control(v, 238, 434, 78, LV_SYMBOL_NEXT, 8);
+    v->label = make_label(v->body, "", lv_color_hex(0));
+    lv_obj_set_pos(v->label, 10, 0);
+    lv_obj_set_width(v->label, 300);
+    lv_label_set_long_mode(v->label, LV_LABEL_LONG_MODE_WRAP);
+    // Snap manual touch drags to whole lines when scrolling ends so no letter is cut.
+    lv_obj_add_event_cb(v->body, [](lv_event_t *event) {
+        auto *v = static_cast<Viewer *>(lv_event_get_user_data(event));
+        const int32_t cur = lv_obj_get_scroll_y(v->body);
+        const int32_t snapped = snap_scroll_to_line(v, cur);
+        if (snapped != cur) lv_obj_scroll_to_y(v->body, snapped, LV_ANIM_OFF);
+    }, LV_EVENT_SCROLL_END, v);
+    Bookmark mark;
+    const bool saved = read_bookmark(v, &mark);
+    if (saved) { v->font_size = mark.font; v->dark = mark.dark != 0; }
+    text_page(v, saved ? mark.offset : 0, saved ? mark.scroll : 0);
 }
 #else
 namespace {
@@ -861,11 +1009,37 @@ bool read_bookmark(Viewer *v, Bookmark *mark)
 
 const lv_font_t *reader_font(unsigned size)
 {
-    static lv_font_t medium = lv_font_montserrat_18;
+    static lv_font_t medium = lv_font_montserrat_16;
     static lv_font_t large = lv_font_montserrat_28;
     medium.fallback = lyra::font::ui();
     large.fallback = lyra::font::ui();
     return size == 0 ? lyra::font::ui() : size == 1 ? &medium : &large;
+}
+
+int32_t reader_line_height(Viewer *v)
+{
+    const lv_font_t *font = reader_font(v->font_size);
+    const int32_t lh = lv_font_get_line_height(font) +
+                       lv_obj_get_style_text_line_space(v->label, LV_PART_MAIN);
+    return lh > 0 ? lh : 16;
+}
+
+int32_t reader_page_height(Viewer *v)
+{
+    const int32_t lh = reader_line_height(v);
+    const int32_t lines = std::max<int32_t>(1, 356 / lh);
+    return lines * lh;
+}
+
+int32_t snap_scroll_to_line(Viewer *v, int32_t y)
+{
+    const int32_t lh = reader_line_height(v);
+    if (y <= 0) return 0;
+    const int32_t max_scroll = std::max<int32_t>(0,
+        lv_obj_get_scroll_bottom(v->body) + lv_obj_get_scroll_y(v->body));
+    int32_t snapped = ((y + lh / 2) / lh) * lh;
+    if (snapped > max_scroll) snapped = (max_scroll / lh) * lh;
+    return std::max<int32_t>(0, snapped);
 }
 
 void reader_style(Viewer *v)
@@ -877,7 +1051,16 @@ void reader_style(Viewer *v)
     lv_obj_set_style_text_color(v->label, fg, 0);
     lv_obj_set_style_text_font(v->label, reader_font(v->font_size), 0);
     lv_obj_set_style_text_color(v->status, fg, 0);
+    // Size the reading viewport to an exact multiple of line_height so no letter
+    // at the top or bottom edge is ever sliced in half.
+    const int32_t page_h = reader_page_height(v);
+    const int32_t top_y = 72 + (356 - page_h) / 2;
+    lv_obj_set_pos(v->body, 0, top_y);
+    lv_obj_set_size(v->body, 320, page_h);
+    lv_obj_set_pos(v->label, 10, 0);
     lv_obj_update_layout(v->body);
+    const int32_t cur_y = lv_obj_get_scroll_y(v->body);
+    lv_obj_scroll_to_y(v->body, snap_scroll_to_line(v, cur_y), LV_ANIM_OFF);
 }
 
 bool text_page(Viewer *v, uint32_t offset, uint32_t scroll = 0)
@@ -913,6 +1096,15 @@ bool text_page(Viewer *v, uint32_t offset, uint32_t scroll = 0)
             const unsigned needed = lead < 0x80 ? 1 : lead < 0xE0 ? 2 : lead < 0xF0 ? 3 : 4;
             if (count - last < needed) count = last;
         }
+        // Prefer breaking a chunk on whitespace/newline so words are not split across pages.
+        const size_t min_break = count > start + 64 ? count - 48 : start;
+        for (size_t b = count; b > min_break; --b) {
+            const char ch = v->text[b - 1];
+            if (ch == '\n' || ch == ' ' || ch == '\t') {
+                count = b;
+                break;
+            }
+        }
     }
     v->offset = offset + start;
     v->next_offset = offset + count;
@@ -934,8 +1126,41 @@ bool text_page(Viewer *v, uint32_t offset, uint32_t scroll = 0)
         static_cast<unsigned long>(v->offset), static_cast<unsigned long>(v->file_size));
     lv_label_set_text(v->status, position);
     reader_style(v);
-    lv_obj_scroll_to_y(v->body, scroll, LV_ANIM_OFF);
+    lv_obj_scroll_to_y(v->body, snap_scroll_to_line(v, static_cast<int32_t>(scroll)), LV_ANIM_OFF);
     return true;
+}
+
+void text_next(Viewer *v);
+void text_previous(Viewer *v, bool bottom = false);
+
+void text_page_scroll(Viewer *v, int direction)
+{
+    const int32_t lh = reader_line_height(v);
+    const int32_t page_h = reader_page_height(v);
+    const int32_t cur = lv_obj_get_scroll_y(v->body);
+    const int32_t rem_bottom = lv_obj_get_scroll_bottom(v->body);
+    if (direction > 0) {
+        if (rem_bottom <= lh / 2) {
+            text_next(v);
+            return;
+        }
+        int32_t next_y = ((cur + page_h) / lh) * lh;
+        const int32_t max_y = cur + rem_bottom;
+        if (next_y > max_y) next_y = max_y;
+        // Snap down to whole line unless we are already at the very last line.
+        if (next_y < max_y) next_y = (next_y / lh) * lh;
+        else next_y = ((max_y + lh - 1) / lh) * lh;
+        lv_obj_scroll_to_y(v->body, std::min(next_y, max_y), LV_ANIM_OFF);
+    } else {
+        if (cur <= lh / 2) {
+            text_previous(v, true);
+            return;
+        }
+        int32_t prev_y = cur - page_h;
+        if (prev_y < 0) prev_y = 0;
+        else prev_y = (prev_y / lh) * lh;
+        lv_obj_scroll_to_y(v->body, prev_y, LV_ANIM_OFF);
+    }
 }
 
 void text_next(Viewer *v)
@@ -1341,9 +1566,16 @@ void render_file_viewer()
         control(v, 160, 434, 74, LV_SYMBOL_DOWN, 6);
         control(v, 238, 434, 78, LV_SYMBOL_NEXT, 8);
         v->label = make_label(v->body, "", lv_color_hex(0));
-        lv_obj_set_pos(v->label, 10, 4);
+        lv_obj_set_pos(v->label, 10, 0);
         lv_obj_set_width(v->label, 300);
         lv_label_set_long_mode(v->label, LV_LABEL_LONG_MODE_WRAP);
+        // Snap manual touch drags to whole lines when scrolling ends so no letter is cut.
+        lv_obj_add_event_cb(v->body, [](lv_event_t *event) {
+            auto *v = static_cast<Viewer *>(lv_event_get_user_data(event));
+            const int32_t cur = lv_obj_get_scroll_y(v->body);
+            const int32_t snapped = snap_scroll_to_line(v, cur);
+            if (snapped != cur) lv_obj_scroll_to_y(v->body, snapped, LV_ANIM_OFF);
+        }, LV_EVENT_SCROLL_END, v);
         Bookmark mark;
         const bool saved = read_bookmark(v, &mark);
         if (saved) { v->font_size = mark.font; v->dark = mark.dark; }
@@ -1403,6 +1635,11 @@ View file_viewer_back_view()
 {
     return s_file_back_view;
 }
+
+#if !defined(LYRA_PLATFORM_DENVER)
+bool file_viewer_has_overlay() { return false; }
+bool file_viewer_close_overlay() { return false; }
+#endif
 
 namespace {
 struct DocumentRowContext {

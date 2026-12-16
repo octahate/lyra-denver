@@ -23,26 +23,42 @@ void denver_alac_unload(void)
     api = NULL;
 }
 
-static bool load(void)
+static bool read_header_pio(uint32_t addr, void *dst, uint32_t len)
 {
     int (*const read_flash)(uint32_t, void *, uint32_t) = (void *)(uintptr_t)SPI_READ;
-    _Alignas(64) uint32_t header[8];
+    uint8_t *out = (uint8_t *)dst;
+    while (len > 0) {
+        const uint32_t chunk = len > 15u ? 15u : len;
+        if (read_flash(addr, out, chunk) != 0) return false;
+        addr += chunk;
+        out += chunk;
+        len -= chunk;
+    }
+    return true;
+}
+
+static bool load(void)
+{
+    enum { HEADER_BYTES = 32 };
+    uint32_t header[8];
+    int (*const read_flash)(uint32_t, void *, uint32_t) = (void *)(uintptr_t)SPI_READ;
     denver_alac_load_stage = 1;
-    if (read_flash(ALAC_FLASH, header, sizeof(header)) != 0 ||
+    if (!read_header_pio(ALAC_FLASH, header, HEADER_BYTES) ||
         header[0] != 0x3252594cu || header[1] != ALAC_IMAGE_BYTES ||
         header[2] != ALAC_MEMORY_BYTES || header[3] != ALAC_ENTRY ||
         header[4] != ALAC_RELOCATIONS || header[5] != ALAC_DIGEST ||
         header[6] != ALAC_BODY_BYTES || header[7] != 0)
         return false;
-    const uint32_t capacity = ALAC_MEMORY_BYTES > ALAC_PADDED_BYTES
+    const uint32_t raw_capacity = ALAC_MEMORY_BYTES > ALAC_PADDED_BYTES
         ? ALAC_MEMORY_BYTES : ALAC_PADDED_BYTES;
+    const uint32_t capacity = (raw_capacity + 63u) & ~63u;
     denver_alac_load_stage = 2;
     image = denver_alloc(capacity, 64);
     if (!image) return false;
     denver_alac_load_stage = 3;
     for (uint32_t at = 0; at < ALAC_PADDED_BYTES; at += 512) {
         const uint32_t left = ALAC_PADDED_BYTES - at;
-        if (read_flash(ALAC_FLASH + sizeof(header) + at, image + at,
+        if (read_flash(ALAC_FLASH + HEADER_BYTES + at, image + at,
                        left < 512 ? left : 512) != 0)
             goto failed;
     }
@@ -58,8 +74,8 @@ static bool load(void)
             goto failed;
         *(uint32_t *)(image + offset) = (uint32_t)(uintptr_t)(image + addend);
     }
-    memset(image + ALAC_IMAGE_BYTES, 0, ALAC_MEMORY_BYTES - ALAC_IMAGE_BYTES);
-    ((void (*)(void *, uint32_t))(uintptr_t)DCACHE_SYNC)(image, ALAC_MEMORY_BYTES);
+    memset(image + ALAC_IMAGE_BYTES, 0, capacity - ALAC_IMAGE_BYTES);
+    ((void (*)(void *, uint32_t))(uintptr_t)DCACHE_SYNC)(image, capacity);
     ((void (*)(void *, uint32_t))(uintptr_t)ICACHE_SYNC)(image, ALAC_IMAGE_BYTES);
     api = ((const struct denver_alac_api *(*)(void))(uintptr_t)(image + ALAC_ENTRY))();
     return true;

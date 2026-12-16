@@ -81,19 +81,28 @@ FT_Face = ctypes.POINTER(FT_FaceRec)
 
 def generate(output_path: Path):
     root = Path(__file__).resolve().parent
-    font_path = root / "lvgl/scripts/built_in_font/SourceHanSansSC-Normal.otf"
+    font_dir = root / "lvgl/scripts/built_in_font"
     template_font = root.parent / "main/lyra_unicode_16.c"
 
     lib = FT_Library()
     if ft.FT_Init_FreeType(ctypes.byref(lib)) != 0:
         raise RuntimeError("Failed to initialize FreeType")
 
-    face = FT_Face()
-    if ft.FT_New_Face(lib, str(font_path).encode("utf-8"), 0, ctypes.byref(face)) != 0:
-        raise RuntimeError(f"Failed to load font {font_path}")
+    def open_face(filename: str):
+        f = FT_Face()
+        p = font_dir / filename
+        if ft.FT_New_Face(lib, str(p).encode("utf-8"), 0, ctypes.byref(f)) != 0:
+            raise RuntimeError(f"Failed to load font {p}")
+        ft.FT_Set_Pixel_Sizes(f, 0, 12)
+        return f
 
-    # 12 px pixel size
-    ft.FT_Set_Pixel_Sizes(face, 0, 12)
+    # Primary crisp Montserrat-Medium (matches lv_font_montserrat_12/16/28!),
+    # falling back to DejaVuSans and SourceHanSansSC for any glyph Montserrat lacks.
+    faces = [
+        open_face("Montserrat-Medium.ttf"),
+        open_face("DejaVuSans.ttf"),
+        open_face("SourceHanSansSC-Normal.otf"),
+    ]
 
     # Extract codepoints from template
     text = template_font.read_text(encoding="utf-8")
@@ -111,8 +120,16 @@ def generate(output_path: Path):
     metrics = ["    {.bitmap_index = 0, .adv_w = 0, .box_w = 0, .box_h = 0, .ofs_x = 0, .ofs_y = 0} /* id = 0 reserved */,"]
     offset = 0
 
+    FT_LOAD_RENDER = 1 << 2
+    FT_LOAD_TARGET_LIGHT = 1 << 16
+
     for cp in codepoints:
-        ft.FT_Load_Char(face, cp, 1 << 2)  # FT_LOAD_RENDER
+        face = faces[-1]
+        for cand in faces:
+            if ft.FT_Get_Char_Index(cand, cp) != 0:
+                face = cand
+                break
+        ft.FT_Load_Char(face, cp, FT_LOAD_RENDER | FT_LOAD_TARGET_LIGHT)
         slot = face.contents.glyph.contents
         bm = slot.bitmap
         w = bm.width
@@ -137,18 +154,16 @@ def generate(output_path: Path):
         for y in range(h):
             for x in range(w):
                 val = bm.buffer[y * bm.pitch + x]
-                # Map 0..255 to 0..3 (2 bpp)
-                val2 = (val + 42) // 85
-                if val2 > 3: val2 = 3
-                raw_pixels.append(val2)
+                # Map 0..255 to 0..15 (full 4-bpp smooth anti-aliasing!)
+                val4 = (val * 15 + 127) // 255
+                if val4 > 15: val4 = 15
+                raw_pixels.append(val4)
 
         packed = bytearray()
-        for i in range(0, len(raw_pixels), 4):
-            chunk = raw_pixels[i:i+4]
-            while len(chunk) < 4:
-                chunk.append(0)
-            b = (chunk[0] << 6) | (chunk[1] << 4) | (chunk[2] << 2) | chunk[3]
-            packed.append(b)
+        for i in range(0, len(raw_pixels), 2):
+            hi = raw_pixels[i]
+            lo = raw_pixels[i + 1] if i + 1 < len(raw_pixels) else 0
+            packed.append((hi << 4) | lo)
 
         hex_bytes = ", ".join(f"0x{b:x}" for b in packed)
         bitmaps.append(f"    /* U+{cp:04X} */\n    {hex_bytes},\n")
@@ -162,8 +177,8 @@ def generate(output_path: Path):
     )
 
     out = f"""/*
- * Generated 12px 2BPP Unicode font for Denver KMP-284RO.
- * Source: Source Han Sans SC Normal @ 12px.
+ * Generated 12px 4BPP smooth anti-aliased Unicode font for Denver KMP-284RO.
+ * Source: Montserrat Medium + DejaVu Sans / Source Han Sans SC fallback @ 12px.
  * Total glyphs: {len(codepoints)}, total bitmap bytes: {offset}.
  */
 
@@ -199,7 +214,7 @@ static lv_font_fmt_txt_dsc_t font_dsc = {{
     .kern_dsc = NULL,
     .kern_scale = 0,
     .cmap_num = 1,
-    .bpp = 2,
+    .bpp = 4,
     .kern_classes = 0,
     .bitmap_format = 0,
 }};

@@ -55,9 +55,7 @@ void denver_spectrum_feed_pcm16(const int16_t *samples, size_t count)
     // Analyze 32 mono samples
     int32_t mono[32];
     for (size_t i = 0; i < 32; ++i) {
-        int32_t l = samples[i * 2];
-        int32_t r = samples[i * 2 + 1];
-        mono[i] = (l + r) / 2;
+        mono[i] = samples[i];
     }
 
     // Band 0: Deep Sub-bass (average magnitude)

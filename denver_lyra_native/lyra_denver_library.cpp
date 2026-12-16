@@ -40,18 +40,20 @@ esp_err_t save(const size_t *indices, size_t count, size_t current, uint32_t pos
     header.tracks = static_cast<uint16_t>(count);
     header.current = static_cast<uint16_t>(current);
     header.position_ms = position;
-    uint8_t lengths[kMaxTracks];
     for (size_t i = 0; i < count; ++i) {
         const char *path = denver_track_path(indices[i]);
         if (!path || strncmp(path, "/sdcard/", 8) || strlen(path) >= kMaxPath)
             return ESP_ERR_INVALID_ARG;
-        lengths[i] = static_cast<uint8_t>(strlen(path));
-        header.payload += 1 + lengths[i];
+        header.payload += 1 + static_cast<uint32_t>(strlen(path));
     }
     uint32_t crc = denver_state_crc32(UINT32_MAX, &header, offsetof(Header, checksum));
     for (size_t i = 0; i < count; ++i) {
-        crc = denver_state_crc32(crc, &lengths[i], 1);
-        crc = denver_state_crc32(crc, denver_track_path(indices[i]), lengths[i]);
+        const char *path = denver_track_path(indices[i]);
+        if (!path)
+            return ESP_ERR_INVALID_ARG;
+        const uint8_t len = static_cast<uint8_t>(strlen(path));
+        crc = denver_state_crc32(crc, &len, 1);
+        crc = denver_state_crc32(crc, path, len);
     }
     header.checksum = ~crc;
     unsigned target;
@@ -61,8 +63,11 @@ esp_err_t save(const size_t *indices, size_t count, size_t current, uint32_t pos
         return opened;
     bool written = true;
     for (size_t i = 0; written && i < count; ++i) {
-        written = denver::write_exact(file, &lengths[i], 1) &&
-                  denver::write_exact(file, denver_track_path(indices[i]), lengths[i]);
+        const char *path = denver_track_path(indices[i]);
+        const uint8_t len = path ? static_cast<uint8_t>(strlen(path)) : 0;
+        written = path != nullptr &&
+                  denver::write_exact(file, &len, 1) &&
+                  denver::write_exact(file, path, len);
     }
     const esp_err_t result = store.finish_write(header, target, file, written);
     if (result == ESP_OK)

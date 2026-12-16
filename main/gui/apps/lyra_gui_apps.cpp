@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "../lyra_gui_internal.h"
 #if defined(LYRA_PLATFORM_DENVER)
+#include "denver_lvgl.h"
 #include "lyra_denver_catalog.h"
 #endif
 
@@ -58,7 +59,7 @@ struct CalculatorState {
 } s_calculator;
 
 const lv_font_t *app_large_font() { return &lv_font_montserrat_28; }
-const lv_font_t *app_key_font() { return &lv_font_montserrat_18; }
+const lv_font_t *app_key_font() { return &lv_font_montserrat_16; }
 
 bool s_stopwatch_running{};
 int64_t s_stopwatch_started_us{};
@@ -591,7 +592,9 @@ void stop_apps_runtime_timers(View next_view)
     s_countdown_status = nullptr;
     s_file_scan_count = nullptr;
 #if defined(LYRA_PLATFORM_DENVER)
-    (void)next_view;
+    if (next_view != View::Ebook && next_view != View::FileViewer) {
+        release_app_file_scan(View::Ebook);
+    }
 #else
     if (next_view != View::Photos && next_view != View::FileViewer) {
         release_app_file_scan(View::Photos);
@@ -614,6 +617,7 @@ void render_apps()
         {lyra::i18n::StringId::Calendar, View::Calendar, LV_SYMBOL_EDIT},
         {lyra::i18n::StringId::Stopwatch, View::Stopwatch, LV_SYMBOL_PLAY},
         {lyra::i18n::StringId::Timer, View::Timer, LV_SYMBOL_REFRESH},
+        {lyra::i18n::StringId::Ebook, View::Ebook, LV_SYMBOL_FILE},
     };
     constexpr int x[] = {9, 164};
     constexpr int y[] = {8, 116};
@@ -835,14 +839,15 @@ void render_timer()
     lv_obj_center(reset_label);
     lv_obj_add_event_cb(reset, countdown_action_cb, LV_EVENT_CLICKED,
                         reinterpret_cast<void *>(uintptr_t(1)));
+#if !defined(LYRA_PLATFORM_DENVER)
     make_setting_toggle(body, 278, tr(lyra::i18n::StringId::TimerAlarm),
         tr(s_timer_alarm_enabled ? lyra::i18n::StringId::On :
                                    lyra::i18n::StringId::Off),
         &s_timer_alarm_enabled);
+#endif
     if (s_countdown_running) ensure_countdown_timer();
 }
 
-#if !defined(LYRA_PLATFORM_DENVER)
 void render_app_files()
 {
     const bool photos = s_view == View::Photos;
@@ -851,7 +856,14 @@ void render_app_files()
                                                 lyra::media::FileKind::Text;
     lv_obj_t *header = make_header(tr(photos ? lyra::i18n::StringId::Photos :
                                                lyra::i18n::StringId::Ebook),
+#if defined(LYRA_PLATFORM_DENVER)
+                                   View::Menu, true, "",
+                                   (s_launched_in_ebook && s_navigation_depth == 0) ?
+                                       static_cast<lv_event_cb_t>([](lv_event_t *) { denver_lvgl_request_exit(); }) :
+                                       static_cast<lv_event_cb_t>(nullptr));
+#else
                                    View::Apps, true, "");
+#endif
     lv_obj_t *reload = make_button(header, 272, 4, 40, 36, kBackground, 5, true);
     lv_obj_t *reload_icon = make_label(reload, LV_SYMBOL_REFRESH, kAccent);
     lv_obj_center(reload_icon);
@@ -925,6 +937,5 @@ void render_app_files()
     make_page_controls(list, 6 + static_cast<int>(row) * 58 + 3,
                        scan.count, kAppFilePageSize);
 }
-#endif
 
 } // namespace lyra::gui::internal

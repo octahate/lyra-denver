@@ -317,6 +317,7 @@ extern lv_obj_t *s_scan_phase_label;
 extern lv_obj_t *s_sort_overlay;
 extern lv_obj_t *s_sort_progress_label;
 extern lv_obj_t *s_playlist_picker;
+extern lv_obj_t *s_confirm_overlay;
 extern lv_obj_t *s_queue_add_popup;
 extern lv_obj_t *s_volume_popup;
 extern lv_obj_t *s_status_volume_label;
@@ -340,7 +341,11 @@ extern size_t s_list_page;
 extern size_t s_list_page_count;
 extern bool s_shuffle;
 extern RepeatMode s_repeat_mode;
+#if defined(LYRA_PLATFORM_DENVER)
+extern uint16_t *s_shuffle_order;
+#else
 extern uint32_t *s_shuffle_order;
+#endif
 extern size_t s_shuffle_count;
 extern size_t s_shuffle_cursor;
 extern bool s_audio_eof_seen;
@@ -380,6 +385,10 @@ extern bool s_playlist_create_from_queue;
 extern bool s_queue_add_mode;
 extern bool s_queue_edit_mode;
 extern bool s_show_nav;
+#if defined(LYRA_PLATFORM_DENVER)
+extern bool s_denver_cover_enabled;
+extern bool s_launched_in_ebook;
+#endif
 extern bool s_setup_pending;
 extern bool s_setup_scan_active;
 extern char s_search_query[48];
@@ -410,7 +419,13 @@ extern lyra::media::GroupKind s_playback_group_kind;
 extern size_t s_playback_group;
 extern size_t s_playback_playlist;
 extern lyra::media::SmartPlaylistKind s_playback_smart_playlist;
-extern size_t *s_saved_queue;
+#if defined(LYRA_PLATFORM_DENVER)
+using SavedQueueIndex = uint16_t;
+extern size_t s_saved_queue_capacity;
+#else
+using SavedQueueIndex = size_t;
+#endif
+extern SavedQueueIndex *s_saved_queue;
 extern size_t s_saved_queue_count;
 extern bool s_saved_queue_pending;
 extern uint32_t s_saved_playback_position_ms;
@@ -510,6 +525,7 @@ void reset_shuffle_queue();
 size_t *allocate_queue_indices(size_t capacity = lyra::media::kMaxTracks);
 void free_queue_indices(size_t *indices);
 void clear_saved_queue();
+bool assign_saved_queue(const size_t *indices, size_t count);
 void discard_pending_saved_queue();
 bool restore_saved_queue_if_pending();
 bool resume_saved_track_if_pending();
@@ -538,6 +554,12 @@ bool begin_crossfade_pause();
 void request_manual_queue_move(int direction);
 void player_toggle_lyrics(int direction);
 bool file_viewer_handle_swipe(int direction);
+bool file_viewer_has_overlay();
+bool file_viewer_close_overlay();
+#if defined(LYRA_PLATFORM_DENVER)
+void flush_denver_bookmarks();
+void refresh_menu_after_queue_restore();
+#endif
 void calendar_shift_month(int direction);
 void nav_play_cb(lv_event_t *);
 void update_virtual_transport();
@@ -557,8 +579,14 @@ void make_status_bar();
 lv_obj_t *make_header(const char *title, View back, bool show_back = false, const char *right = nullptr, lv_event_cb_t custom_back = nullptr);
 void make_queue_add_mode_toggle(lv_obj_t *parent, int x, int y, int width = 40, int height = 36);
 void dismiss_overlay_cb(lv_event_t *event);
+void register_confirm_overlay(lv_obj_t *overlay);
+bool close_confirm_overlay();
 void show_notice(const char *title_text, const char *message_text);
 bool close_notice();
+bool has_notice_overlay();
+bool has_player_overlay();
+bool close_player_overlays();
+bool is_player_visualizer_active();
 lv_obj_t *make_row(lv_obj_t *parent, int y, const char *icon_text, const char *title, const char *subtitle, View target, int height = 54);
 void release_boot_image();
 bool load_brand_logo();

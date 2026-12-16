@@ -14,14 +14,19 @@ STOCK_HASH = "d61167603defa3fd8fc61ddb0d73da723b142391d64a4b216ab06c9cf6136acb"
 FLASH_END = 0x800000
 LOADER_FLASH = 0x739000
 APP_FLASH = 0x73A000
-ALAC_FLASH = 0x7E0000
+AAC_FLASH = 0x7A4000
+FLAC_FLASH = 0x7C0000
+FONT_FLASH = 0x7C4000
+ALAC_FLASH = 0x7FC000
 STUB_FLASH = 0x7FE88
 STUB_RAM = 0x0207DE88
-STUB_CODE_LIMIT = 600
+STUB_CODE_LIMIT = 720
 STUB_STATE_BYTES = 8
 STUB_FLASH_CAPACITY = 792
 GAME_ENTRY = 0x0201CA58
 GAME_DISPATCH = (0x07D9B4, 0x07DB04)
+GAME_CLEAR_BG_CALL = 0x0201CA78
+GAME_CLEAR_BG_FLASH = STUB_FLASH + GAME_CLEAR_BG_CALL - STUB_RAM
 GAME_HOOK = 0x0201CA8C
 GAME_RETURN = 0x0201CB78
 POST_GAME_CALL = 0x0201F254
@@ -43,7 +48,6 @@ STOCK_VERSION = b"Ax3295B-V1.0"
 LYRA_VERSION = b"Ax3295B-LY35"
 ICON_DIR = ROOT / "assets/icons"
 SYSTEM_THEME = ROOT / "assets/system_theme.zip"
-USB_CONNECTED_ART = ROOT / "resources/usb-connected.jpg"
 
 
 def resource_slot(stock, resource_id):
@@ -62,8 +66,6 @@ def patch_system_icons(image, stock):
     resource_ids = list(range(26, 32)) + list(range(49, 75))
     patched_count = 0
     for res_id in resource_ids:
-        if res_id == 50:
-            continue  # The theme replaces the vocabulary icon with transparency.
         bmp_path = ICON_DIR / f"res_{res_id:03d}.bmp"
         if not bmp_path.exists():
             continue
@@ -80,6 +82,8 @@ def patch_system_theme(image, stock):
     with ZipFile(SYSTEM_THEME) as archive:
         for entry in archive.infolist():
             resource_id = int(Path(entry.filename).stem)
+            if resource_id in (50, 130):
+                continue  # Keep the Audiobook icon (res_050) and stock label visible.
             if resource_id != 50 and resource_id in (*range(26, 32), *range(49, 75), VERSION_RESOURCE):
                 raise ValueError(f"Theme would overwrite reserved resource {resource_id}")
             offset, capacity = resource_slot(stock, resource_id)
@@ -129,11 +133,12 @@ def patch_stock_ui(image, stock):
                      entry[5], branch(4, GAME_DISPLAY_CLEANUP + 32, 0x0201F0BC))
 
     # Both carousel draw paths pass the text luminance to the stock font.
+    # Light Glossy Pink Y2K wallpapers keep stock dark text (0x00) for crisp legibility.
     for address in (0x02016FC8, 0x020170B0):
         offset = STUB_FLASH + address - STUB_RAM
         if struct.unpack_from("<I", stock, offset)[0] != 0x9d000000:
             raise ValueError("Stock launcher text draw has moved")
-        struct.pack_into("<I", image, offset, 0x9d0000ff)
+        struct.pack_into("<I", image, offset, 0x9d000000)
 
 
 def patch_stock_usb(image, stock):
@@ -273,14 +278,20 @@ def capsule(elf, *, compressed=True):
     return header + stored.ljust(padded, b"\0")
 
 
-def pack(stock, trampoline, loader, application, *, installer=False, alac=b""):
+def pack(stock, trampoline, loader, application, *, installer=False, alac=b"", aac=b"", flac=b"", font_pack=b""):
     if len(stock) != FLASH_END or hashlib.sha256(stock).hexdigest() != STOCK_HASH:
         raise ValueError("The input is not the verified 8 MiB stock Denver dump")
     if (not 0 < len(trampoline) <= STUB_CODE_LIMIT or len(trampoline) % 4 or
             not 0 < len(loader) <= APP_FLASH - LOADER_FLASH or len(loader) % 512):
         raise ValueError("Denver loader lengths exceed their reserved ranges")
-    if not 32 <= len(application) <= ALAC_FLASH - APP_FLASH or application[:4] != b"LYR2" or len(application) % 16:
+    if not 32 <= len(application) <= AAC_FLASH - APP_FLASH or application[:4] != b"LYR2" or len(application) % 16:
         raise ValueError("Application capsule is outside its flash range")
+    if aac and (not 32 <= len(aac) <= FLAC_FLASH - AAC_FLASH or aac[:4] != b"LYR2" or len(aac) % 16):
+        raise ValueError("AAC capsule is outside its flash range")
+    if flac and (not 32 <= len(flac) <= FONT_FLASH - FLAC_FLASH or flac[:4] != b"LYR2" or len(flac) % 16):
+        raise ValueError("FLAC capsule is outside its flash range")
+    if font_pack and (not 32 <= len(font_pack) <= ALAC_FLASH - FONT_FLASH or font_pack[:4] != b"DFN1" or len(font_pack) % 16):
+        raise ValueError("Flash font pack is outside its flash range")
     if alac and (not 32 <= len(alac) <= FLASH_END - ALAC_FLASH or alac[:4] != b"LYR2" or len(alac) % 16):
         raise ValueError("ALAC capsule is outside its flash range")
     if stock[STUB_FLASH:STUB_FLASH + STUB_FLASH_CAPACITY] != bytes(STUB_FLASH_CAPACITY):
@@ -316,6 +327,14 @@ def pack(stock, trampoline, loader, application, *, installer=False, alac=b""):
     back_filter = int((ROOT / "build/game_back_filter.addr").read_text(), 16)
     if not STUB_RAM < back_filter < STUB_RAM + len(trampoline):
         raise ValueError("Back filter is outside the launcher")
+    audiobook = int((ROOT / "build/game_audiobook.addr").read_text(), 16)
+    if not STUB_RAM < audiobook < STUB_RAM + len(trampoline):
+        raise ValueError("Audiobook trampoline is outside the launcher")
+    clear_bg = int((ROOT / "build/game_clear_bg.addr").read_text(), 16)
+    if not STUB_RAM < clear_bg < STUB_RAM + len(trampoline):
+        raise ValueError("Game4 clear_bg hook is outside the launcher")
+    if struct.unpack_from("<I", stock, GAME_CLEAR_BG_FLASH)[0] != branch(1, GAME_CLEAR_BG_CALL, 0x0200C5A8):
+        raise ValueError("Stock Game 4 background clear call has moved")
     if struct.unpack_from("<I", stock, BACK_DISPATCH_FLASH)[0] != 0xA44BFFFF:
         raise ValueError("Stock input dispatch has moved")
     image = bytearray(stock)
@@ -323,25 +342,23 @@ def pack(stock, trampoline, loader, application, *, installer=False, alac=b""):
     patch_stock_usb(image, stock)
     struct.pack_into("<I", image, BACK_DISPATCH_FLASH, branch(0, BACK_DISPATCH, back_filter))
     struct.pack_into("<I", image, POST_GAME_FLASH, branch(1, POST_GAME_CALL, post_game))
+    struct.pack_into("<I", image, GAME_CLEAR_BG_FLASH, branch(1, GAME_CLEAR_BG_CALL, clear_bg))
     image[MUSIC_HOOK_FLASH:MUSIC_HOOK_FLASH + len(hook_music)] = hook_music
-    # Keep the stock carousel indexing, but route tapping the hidden ABC slot
-    # directly to the touch callback's return epilogue, before app_switch.
-    struct.pack_into("<I", image, VOCABULARY_DISPATCH_FLASH, 0x02017448)
+    # Route the Audiobook slot to Lyra's ebook reader launch trampoline.
+    struct.pack_into("<I", image, VOCABULARY_DISPATCH_FLASH, audiobook)
     image[GAME_HOOK_FLASH:GAME_HOOK_FLASH + len(hook_game)] = hook_game
     image[STUB_FLASH:STUB_FLASH + len(trampoline)] = trampoline
     image[LOADER_FLASH:LOADER_FLASH + len(loader)] = loader
     image[APP_FLASH:APP_FLASH + len(application)] = application
+    if aac:
+        image[AAC_FLASH:AAC_FLASH + len(aac)] = aac
+    if flac:
+        image[FLAC_FLASH:FLAC_FLASH + len(flac)] = flac
+    if font_pack:
+        image[FONT_FLASH:FONT_FLASH + len(font_pack)] = font_pack
     image[ALAC_FLASH:ALAC_FLASH + len(alac)] = alac
     patch_system_icons(image, stock)
-    if SYSTEM_THEME.is_file():
-        patch_system_theme(image, stock)
-    connected_art = USB_CONNECTED_ART.read_bytes()
-    offset, capacity = resource_slot(stock, 164)
-    if (not 0 < len(connected_art) <= capacity or not connected_art.startswith(b"\xff\xd8")
-            or not connected_art.endswith(b"\xff\xd9")):
-        raise ValueError("The USB connected image does not fit the stock JPEG slot")
-    struct.pack_into("<I", image, RESOURCE_TABLE + 164 * 8 + 4, len(connected_art))
-    image[offset:offset + capacity] = connected_art.ljust(capacity, b"\0")
+    patch_system_theme(image, stock)
     if installer:
         relative, size = struct.unpack_from("<II", stock, RESOURCE_TABLE + VERSION_RESOURCE * 8)
         end = VERSION_FLASH + len(STOCK_VERSION)
@@ -370,7 +387,13 @@ def main():
     raw_loader = (ROOT / "build/flash_loader.bin").read_bytes()
     loader = raw_loader.ljust(align(len(raw_loader), 512), b"\0")
     alac = (ROOT / "build/denver_alac_capsule.bin").read_bytes()
-    image = pack(STOCK.read_bytes(), trampoline, loader, app, installer=args.installer, alac=alac)
+    aac_path = ROOT / "build/denver_aac_capsule.bin"
+    aac = aac_path.read_bytes() if aac_path.exists() else b""
+    flac_path = ROOT / "build/denver_flac_capsule.bin"
+    flac = flac_path.read_bytes() if flac_path.exists() else b""
+    font_pack_path = ROOT / "build/denver_flash_font.bin"
+    font_pack = font_pack_path.read_bytes() if font_pack_path.exists() else b""
+    image = pack(STOCK.read_bytes(), trampoline, loader, app, installer=args.installer, alac=alac, aac=aac, flac=flac, font_pack=font_pack)
     with args.output.open("xb") as target:
         target.write(image)
     kind = "Unverified updater candidate" if args.installer else "Review image"

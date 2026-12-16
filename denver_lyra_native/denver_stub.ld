@@ -19,3 +19,4 @@ denver_game_display_cleanup = 0x0201f094;
 denver_tick_counter = 0x0209e720;
 denver_input_dispatch = 0x02006948;
 denver_input_done = 0x02006a78;
+denver_stock_clear_bg = 0x0200c5a8;

@@ -53,12 +53,15 @@ void *denver_alloc(uint32_t bytes, uint32_t alignment);
 void denver_free(void *pointer);
 uint32_t denver_heap_largest_free(void);
 void denver_idle_tick(void);
+void denver_idle_ms(uint32_t ms);
 int denver_volume_button(bool poll_stock_keys);
-bool denver_power_button(bool poll_stock_keys);
+int denver_power_button(bool poll_stock_keys);
+void denver_request_power_off(void);
 void denver_screen_set_blanked(bool blanked);
 bool denver_screen_is_blanked(void);
 struct denver_touch denver_touch_read(void);
 uint32_t denver_touch_last_interaction_ms(void);
+void denver_touch_reset_inactivity(void);
 bool denver_touch_is_pressed(void);
 uint8_t denver_battery_level(void);
 bool denver_poll_usb_host(void);
@@ -71,6 +74,7 @@ bool denver_frame_rect(uint8_t *frame, const uint16_t *rgb565, unsigned x, unsig
 void denver_frame_present(uint8_t *frame);
 bool denver_write_diagnostic_log(void);
 uint32_t denver_get_diagnostic_text(char *out, uint32_t capacity);
+void denver_log_event(const char *tag, const char *detail, bool flush_now);
 
 #ifdef __cplusplus
 }

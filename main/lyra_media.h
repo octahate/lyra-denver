@@ -15,7 +15,7 @@ namespace lyra::media {
 // Product ceiling. Full Track records live in the MicroSD catalog; only compact
 // ordering/path indexes and a small record cache remain resident in PSRAM.
 #if defined(LYRA_PLATFORM_DENVER)
-constexpr size_t kMaxTracks = 256;
+constexpr size_t kMaxTracks = 2048;
 #else
 constexpr size_t kMaxTracks = 10000;
 #endif

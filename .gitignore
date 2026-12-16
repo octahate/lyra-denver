@@ -8,7 +8,8 @@ sdkconfig.old
 /components/lyra_board/.cproject
 /components/lyra_board/.project
 
-assets/
+/assets/
+!/denver_lyra_native/assets/
 
 /board/JC3248W535EN/reference/bsp/
 /board/JC3248W535EN/reference/datasheets/

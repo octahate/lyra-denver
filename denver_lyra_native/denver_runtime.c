@@ -156,8 +156,12 @@ int _open(const char *path, int flags, ...)
     if (!name || !*name)
         return fail(ENOENT);
     const int slot = denver_sd_open(name);
-    if (slot < 0 || slot >= FILE_COUNT)
+    if (slot < 0)
         return fail(ENOENT);
+    if (slot >= FILE_COUNT) {
+        denver_sd_close(slot);
+        return fail(ENOENT);
+    }
     const int length = denver_sd_size(slot);
     if (length < 0) {
         denver_sd_close(slot);
@@ -381,11 +385,17 @@ int _kill_r(struct _reent *reent, int pid, int signal)
     return -1;
 }
 
+static bool launcher_return_armed;
+
 int denver_runtime_run(void (*application)(void))
 {
-    if (__builtin_setjmp(launcher_return))
+    launcher_return_armed = true;
+    if (__builtin_setjmp(launcher_return)) {
+        launcher_return_armed = false;
         return -1;
+    }
     application();
+    launcher_return_armed = false;
     return 0;
 }
 
@@ -393,7 +403,11 @@ void _exit(int code)
 {
     (void)code;
     // Newlib abort/exit ends the loaded app, leaving the stock OS running.
-    __builtin_longjmp(launcher_return, 1);
+    if (launcher_return_armed) {
+        launcher_return_armed = false;
+        __builtin_longjmp(launcher_return, 1);
+    }
+    for (;;) {}
 }
 
 void denver_lvgl_assert(const char *file, unsigned line)
@@ -401,6 +415,12 @@ void denver_lvgl_assert(const char *file, unsigned line)
     lvgl_assertion.file = file;
     lvgl_assertion.line = line;
     _exit(1);
+}
+
+void denver_lvgl_assert_info(const char **file, unsigned *line)
+{
+    if (file) *file = lvgl_assertion.file;
+    if (line) *line = lvgl_assertion.line;
 }
 
 void denver_runtime_cleanup(void)

@@ -76,7 +76,7 @@ void close_stream(Cover &cover)
     cover.file = -1;
     if (cover.thumbnail >= 0) denver_sd_close(cover.thumbnail);
     cover.thumbnail = -1;
-    lv_free(cover.workspace);
+    if (cover.workspace) denver_free(cover.workspace);
     cover.workspace = nullptr;
 }
 
@@ -85,7 +85,7 @@ void cover_deleted(lv_event_t *event)
     auto *cover = static_cast<Cover *>(lv_event_get_user_data(event));
     close_stream(*cover);
     lv_image_cache_drop(&cover->image);
-    lv_free(cover->pixels);
+    if (cover->pixels) denver_free(cover->pixels);
     lv_free(cover);
 }
 
@@ -102,8 +102,9 @@ bool open_thumbnail(Cover &cover, uint32_t fingerprint)
     const unsigned bytes = width * height * 2;
     if (read && !std::memcmp(header, "ART1", 4) && width && height &&
         width <= kMaxSide && height <= kMaxSide &&
-        denver_sd_size(file) == static_cast<int>(sizeof(header) + bytes)) {
-        cover.pixels = static_cast<uint16_t *>(lv_malloc(bytes));
+        denver_sd_size(file) == static_cast<int>(sizeof(header) + bytes) &&
+        denver_heap_largest_free() > bytes + 12288u) {
+        cover.pixels = static_cast<uint16_t *>(denver_alloc((bytes + 63u) & ~63u, 64));
     }
     if (!cover.pixels) {
         denver_sd_close(file);
@@ -131,9 +132,13 @@ bool prepare(Cover *cover)
         return false;
     }
     if (!cover->key &&
-        open_thumbnail(*cover, denver_mp3_artwork_key(cover->file, cover->offset, cover->remaining)))
+        open_thumbnail(*cover, denver_mp3_artwork_key(cover->file, cover->offset, cover->remaining))) {
+        denver_sd_close(cover->file);
+        cover->file = -1;
         return true;
-    cover->workspace = lv_malloc(kWorkspace);
+    }
+    if (denver_heap_largest_free() <= kWorkspace + 12288u) return false;
+    cover->workspace = denver_alloc(kWorkspace, 64);
     if (!cover->workspace || denver_sd_seek(cover->file, cover->offset) != static_cast<int>(cover->offset) ||
         jd_prepare(&cover->jpeg, input, cover->workspace, kWorkspace, cover) != JDR_OK ||
         cover->jpeg.width > 1024 || cover->jpeg.height > 1024 ||
@@ -149,10 +154,12 @@ bool prepare(Cover *cover)
     const unsigned width = std::max(1u, cover->scaled_w * side / longest);
     const unsigned height = std::max(1u, cover->scaled_h * side / longest);
     const unsigned bytes = width * height * sizeof(uint16_t);
-    cover->pixels = static_cast<uint16_t *>(lv_malloc_zeroed(bytes));
+    if (denver_heap_largest_free() <= bytes + 12288u) return false;
+    cover->pixels = static_cast<uint16_t *>(denver_alloc((bytes + 63u) & ~63u, 64));
     if (!cover->pixels) {
         return false;
     }
+    std::memset(cover->pixels, 0, bytes);
     cover->image.header.magic = LV_IMAGE_HEADER_MAGIC;
     cover->image.header.cf = LV_COLOR_FORMAT_RGB565;
     cover->image.header.w = width;
@@ -236,9 +243,10 @@ void denver_player_artwork(lv_obj_t *parent, const lyra::media::Track &track,
     if (!lyra::gui::internal::s_denver_cover_enabled || !side) return;
     const char *path = track.path;
     const size_t length = std::strlen(path);
+    const bool is_mp3 = length >= 4 && path[length - 4] == '.' && (path[length - 3] | 32) == 'm' &&
+                        (path[length - 2] | 32) == 'p' && path[length - 1] == '3';
     if (std::strncmp(path, "/sdcard/", 8) || length >= lyra::media::kMaxPath ||
-        length < 4 || path[length - 4] != '.' || (path[length - 3] | 32) != 'm' ||
-        (path[length - 2] | 32) != 'p' || path[length - 1] != '3') return;
+        !is_mp3) return;
     auto *cover = static_cast<Cover *>(lv_malloc_zeroed(sizeof(Cover)));
     if (!cover) return;
     cover->file = cover->thumbnail = -1;

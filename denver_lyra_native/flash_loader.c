@@ -12,6 +12,15 @@ enum {
     HEAP_FREE = 0x0204b098,
     DCACHE_SYNC = 0x02039bd4,
     ICACHE_SYNC = 0x02039b58,
+    LCD_ACQUIRE = 0x0201e3e4,
+    LCD_PRESENT = 0x0201f3b8,
+    LCD_PENDING = 0x0209e068,
+    LCD_POOL_MODE = 0x0209e975,
+    LCD_FREE_LIST_0 = 0x020a2844,
+    LCD_FREE_LIST_1 = 0x020a28e8,
+    LCD_BUFFER_A = 0x020b1fc0,
+    LCD_BUFFER_B = 0x020cffc0,
+    LCD_BUFFER_C = 0x020edfc0,
 };
 
 extern uint32_t denver_call_with_stack(uintptr_t entry, uintptr_t stack_top, unsigned installed);
@@ -108,15 +117,42 @@ static bool decode_lz4(struct flash_stream *stream, uint8_t *output, uint32_t ca
     return false;
 }
 
+static void paint_pink_splash(void)
+{
+    const volatile uintptr_t *pending = (const volatile uintptr_t *)(uintptr_t)LCD_PENDING;
+    if (!*pending) {
+        const volatile uint8_t *mode = (const volatile uint8_t *)(uintptr_t)LCD_POOL_MODE;
+        const uintptr_t list = *mode ? LCD_FREE_LIST_0 : LCD_FREE_LIST_1;
+        if (!*(const volatile uintptr_t *)list)
+            return;
+    }
+    const uintptr_t frame = ((uintptr_t (*)(unsigned))(uintptr_t)LCD_ACQUIRE)(0);
+    if (frame != LCD_BUFFER_A && frame != LCD_BUFFER_B && frame != LCD_BUFFER_C)
+        return;
+    uint8_t *dst = (uint8_t *)frame;
+    const uint32_t luma_bytes = 256u * 320u;
+    const uint32_t chroma_bytes = 256u * 160u;
+    // Exact NV21 for Lyra Light Mode Cotton-Candy Pink #FFD9EC: Y=0xD6, V=0x8F, U=0x83.
+    for (uint32_t i = 0; i < luma_bytes; ++i)
+        dst[i] = 0xD6u;
+    uint8_t *chroma = dst + luma_bytes;
+    for (uint32_t i = 0; i < chroma_bytes; i += 2) {
+        chroma[i] = 0x8Fu;
+        chroma[i + 1] = 0x83u;
+    }
+    ((void (*)(uintptr_t))(uintptr_t)LCD_PRESENT)(frame);
+}
+
 // Called by the stock game launcher. Returning restores Denver's main menu.
 #if defined(__or1k__)
 __attribute__((section(".text.startup")))
 #endif
 void denver_flash_entry(void)
 {
+    paint_pink_splash();
     int (*const spi_read)(uint32_t, void *, uint32_t) = (void *)(uintptr_t)SPI_READ;
     void (*const free_memory)(void *) = (void *)(uintptr_t)HEAP_FREE;
-    uint8_t header_buffer[sizeof(struct app_header) + 63];
+    uint8_t header_buffer[64 + 63];
     const struct app_header *header = (void *)(((uintptr_t)header_buffer + 63) & ~(uintptr_t)63);
     if (spi_read(FLASH_APP, (void *)header, sizeof(*header)) != 0 || header->magic != APP_MAGIC)
         return;
